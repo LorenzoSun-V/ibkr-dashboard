@@ -1150,3 +1150,137 @@ def test_broken_new_snapshot_reports_why(data, tmp_path, monkeypatch):
     err = " ".join(res.errors)
     assert "坏的" in err and "不是完整的快照" in err and "No such file" not in err
     assert old.exists()
+
+
+# ---------- 第六轮审查补的情况 ----------
+
+def _wrong_copy(monkeypatch, target: Path):
+    real_copy = backup.shutil.copyfile
+    done = []
+
+    def copyfile(src, dst):
+        if Path(dst) == target and not done:
+            done.append(dst)
+            Path(dst).write_text(WRONG_NAV, encoding="utf-8")
+            return dst
+        return real_copy(src, dst)
+    monkeypatch.setattr(backup.shutil, "copyfile", copyfile)
+
+
+def _two_months_setup(data, tmp_path):
+    _xml(data / "raw", "20261010_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261014_091000_111.xml")
+    return dest, dest / "raw" / "20261010_091000_111.xml"
+
+
+def _restore_io(monkeypatch):
+    monkeypatch.setattr(backup.shutil, "copyfile", shutil_copyfile)
+    monkeypatch.setattr(backup, "_sha256", REAL_SHA)
+    monkeypatch.setattr(Path, "unlink", REAL_UNLINK)
+    monkeypatch.setattr(Path, "write_text", REAL_WRITE_TEXT)
+
+
+REAL_UNLINK = Path.unlink
+REAL_WRITE_TEXT = Path.write_text
+
+
+def test_marker_is_written_before_the_xml(data, tmp_path, monkeypatch):
+    dest, target = _two_months_setup(data, tmp_path)
+    seen = []
+    real_copy = backup.shutil.copyfile
+
+    def copyfile(src, dst):
+        if Path(dst) == target:
+            seen.append(backup._pending_marker(target).exists())
+        return real_copy(src, dst)
+    monkeypatch.setattr(backup.shutil, "copyfile", copyfile)
+    backup.run([dest], keep=5, now=NOW)
+    assert seen == [True]
+    assert not backup._pending_marker(target).exists()  # 核对通过后去掉
+
+
+def test_no_xml_is_created_when_the_marker_cannot_be_written(data, tmp_path, monkeypatch):
+    dest, target = _two_months_setup(data, tmp_path)
+    marker = backup._pending_marker(target)
+
+    def write_text(self, *a, **k):
+        if self == marker:
+            raise OSError(5, "Input/output error")
+        return REAL_WRITE_TEXT(self, *a, **k)
+    monkeypatch.setattr(Path, "write_text", write_text)
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert not target.exists() and not marker.exists()
+    assert res.removed == [] and any("待复核标记" in e for e in res.errors)
+
+
+def test_readback_marker_and_delete_all_failing_leave_no_unmarked_xml(data, tmp_path, monkeypatch):
+    """审查里的场景：错的内容写进 10/10，读回、删除都 EIO。下一轮必须查出来，不能留错的、删对的。"""
+    dest, target = _two_months_setup(data, tmp_path)
+    _wrong_copy(monkeypatch, target)
+
+    def sha(path):
+        if Path(path) == target:
+            raise OSError(5, "Input/output error")
+        return REAL_SHA(path)
+
+    def unlink(self, missing_ok=False):
+        if self == target:
+            raise OSError(5, "Input/output error")
+        return REAL_UNLINK(self, missing_ok=missing_ok)
+    marker = backup._pending_marker(target)
+
+    def write_text(self, *a, **k):
+        if self == marker:
+            raise OSError(5, "Input/output error")
+        return REAL_WRITE_TEXT(self, *a, **k)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(Path, "write_text", write_text)
+    first = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert first.removed == []
+    assert not target.exists() or marker.exists()  # 不会留下一个没标记、没核对过的 XML
+
+    _restore_io(monkeypatch)
+    backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))
+    assert target.read_text(encoding="utf-8") == GOOD  # 留下的 10/10 是正确的
+    assert not marker.exists()
+
+
+def test_ctrl_c_before_the_first_check_leaves_a_marker(data, tmp_path, monkeypatch):
+    dest, target = _two_months_setup(data, tmp_path)
+    _wrong_copy(monkeypatch, target)
+
+    def sha(path):
+        if Path(path) == target:
+            raise KeyboardInterrupt
+        return REAL_SHA(path)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    with pytest.raises(KeyboardInterrupt):
+        backup.run([dest], keep=5, now=NOW)
+    assert target.read_text(encoding="utf-8") == WRONG_NAV
+    assert backup._pending_marker(target).exists()
+
+    _restore_io(monkeypatch)
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert any("校验值对不上" in e for e in second.errors)
+    assert target.read_text(encoding="utf-8") == GOOD
+
+
+def test_wrong_copy_with_local_gone_does_not_replace_the_good_archive(data, tmp_path, monkeypatch):
+    dest, target = _two_months_setup(data, tmp_path)
+    _wrong_copy(monkeypatch, target)
+
+    def sha(path):
+        if Path(path) == target:
+            raise KeyboardInterrupt
+        return REAL_SHA(path)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    with pytest.raises(KeyboardInterrupt):
+        backup.run([dest], keep=5, now=NOW)
+    _restore_io(monkeypatch)
+    (data / "raw" / "20261010_091000_111.xml").unlink()
+    backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))
+    assert not target.exists()
+    assert (dest / "raw" / "20261014_091000_111.xml").read_text(encoding="utf-8") == GOOD

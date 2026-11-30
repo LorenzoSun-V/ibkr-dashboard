@@ -192,27 +192,33 @@ def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Valid
         finally:
             tmp.unlink(missing_ok=True)
     else:
-        try:
-            shutil.copyfile(src, target)
-        except BaseException:
-            target.unlink(missing_ok=True)  # 没写完的新文件：源文件还在本机，删了不丢东西
-            raise
+        # 先把预期校验值写进待复核标记，成功了才建正式文件：之后无论读回失败、NAS 断线还是被中断，
+        # 目的地都不会出现一个没标记、没核对过的 XML（下次同步会先拿标记复核它）
+        marker = _pending_marker(target)
         expected = _sha256(src)
         try:
-            got = _sha256(target)
+            marker.write_text(expected, encoding="ascii")
         except OSError as exc:
-            # 读回出错，不能确认内容是坏的：留着，并在旁边记下预期校验值；
-            # 下次同步先和它比，对上了才算数，对不上就删掉重新复制
-            try:
-                _pending_marker(target).write_text(expected, encoding="ascii")
-            except OSError:
-                target.unlink(missing_ok=True)  # 记不下预期值就没法复核；源文件还在本机，删了下次重新复制
-                raise BackupError(f"复制完读回时出错（{exc}），也记不下待复核的校验值，已删掉这份，下次重新复制") from None
-            valid.hold(target)
+            marker.unlink(missing_ok=True)
+            raise BackupError(f"写不了待复核标记（{exc}），这次没有复制") from None
+        try:
+            shutil.copyfile(src, target)
+        except OSError:
+            target.unlink(missing_ok=True)  # 没写完的新文件：源文件还在本机，删了不丢东西；删不掉的留给标记复核
+            raise
+        try:
+            ok = _sha256(target) == expected
+        except OSError as exc:
+            valid.hold(target)  # 读回出错，不能确认内容：留着，标记也留着，下次再核对
             raise BackupError(f"复制完读回时出错（{exc}），先留着待下次复核") from None
-        if got != expected:
+        if not ok:
             target.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
             raise BackupError("复制后校验值不一致")
+        try:
+            marker.unlink()
+        except OSError:
+            pass  # 内容已经核对过；标记删不掉也没关系，下次复核对上了会再删
     valid.forget(target)
 
 
