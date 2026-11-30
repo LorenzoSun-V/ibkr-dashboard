@@ -16,6 +16,7 @@ manifest.json 里，打成一个 ibkr-dashboard-日期-时间.zip，每个目的
 本机 data/raw 被误删或改坏时，备份那份不受影响。
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -24,7 +25,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -36,7 +39,10 @@ from .config import ROOT, settings
 PREFIX = "ibkr-dashboard-"
 DB_NAME = "ibkr.db"
 SIDECARS = ("-journal", "-wal", "-shm")  # SQLite 放在数据库旁边的日志文件
-STALE_PARTIAL_SECONDS = 3600  # 比这更早、还没写完的快照算中断留下的，可以清掉
+STALE_PARTIAL_SECONDS = 3600  # 比这更早、还没写完的快照或临时文件算中断留下的，可以清掉
+PARTIAL_SUFFIX = ".ibkr-backup-partial"  # 替换 raw 副本时用的临时文件后缀
+LOCK_NAME = ".backup.lock"
+LOCK_TIMEOUT_SECONDS = 600
 
 
 class BackupError(Exception):
@@ -47,6 +53,7 @@ class BackupError(Exception):
 class Result:
     reached: bool = False
     snapshot: Path | None = None
+    removed_snapshots: list[str] = field(default_factory=list)
     copied: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -82,30 +89,42 @@ def _copy_db(src: Path, dst: Path) -> None:
         target.close()
 
 
-def _complete(path: Path) -> bool:
-    """写完的快照：zip 能打开（中断的 zip 没有目录区），清单在里面，而且清单列了数据库。
+def _snapshot_state(path: Path) -> str:
+    """"complete"：zip 能打开，清单列了数据库和校验值，zip 里也确实有数据库。
+    "broken"：zip 本身坏了（中断的 zip 没有目录区）或清单不对，这是文件内容的问题。
+    "unreadable"：读的时候出了系统错误（没权限、I/O 错误），文件本身可能是好的，不能当坏的删。
     只读 zip 目录和清单，不重算校验值，所以每次轮换都检查一遍也不慢。"""
     try:
         with zipfile.ZipFile(path) as zf:
-            return DB_NAME in _manifest_files(zf)
-    except (zipfile.BadZipFile, OSError, ValueError, KeyError):
-        return False
+            files = _manifest_files(zf)
+            return "complete" if DB_NAME in files and DB_NAME in zf.namelist() else "broken"
+    except OSError:
+        return "unreadable"
+    except (zipfile.BadZipFile, ValueError, KeyError, UnicodeDecodeError):
+        return "broken"
 
 
-def _rotate(dest: Path, keep: int, now: datetime) -> None:
-    """只把写完的快照计入保留份数；中断留下的、超过一小时的半成品直接清掉。"""
+def _rotate(dest: Path, keep: int, now: datetime, result: "Result") -> None:
+    """只把完整的快照计入保留份数，最旧的多出来的才删。
+    坏掉且超过一小时的半成品清掉；读不了的一律不动，记一条错误。"""
     snapshots = sorted(p for p in dest.iterdir() if p.is_file() and p.name.startswith(PREFIX) and p.suffix == ".zip")
     complete = []
     for p in snapshots:
-        if _complete(p):
+        state = _snapshot_state(p)
+        if state == "complete":
             complete.append(p)
+        elif state == "unreadable":
+            result.errors.append(f"{p.name} 读不了（权限或 I/O 错误），没有动它，也不算在保留份数里")
         elif now.timestamp() - p.stat().st_mtime > STALE_PARTIAL_SECONDS:
             p.unlink()
+            result.removed_snapshots.append(p.name)
     for old in complete[:-keep] if keep > 0 else []:
         old.unlink()
+        result.removed_snapshots.append(old.name)
 
 
-def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int, now: datetime) -> Path:
+def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int, now: datetime,
+             result: "Result") -> Path:
     """在目的地直接用最终名字写一个 zip（不改名、不建文件夹），manifest.json 最后写，写完复核。
 
     群晖 Cloud Sync 遇到经 SMB 新建的文件夹树会报「同步文件夹不存在」，单个新文件没问题；
@@ -118,7 +137,7 @@ def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int,
     if problems:
         final.unlink(missing_ok=True)
         raise BackupError(f"写到 {dest} 的快照是坏的：{'，'.join(problems)}")
-    _rotate(dest, keep, now)
+    _rotate(dest, keep, now, result)
     return final
 
 
@@ -142,7 +161,7 @@ class _Validity:
 def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Validity) -> None:
     """复制到 target。目的地已有文件时，先写到旁边的临时文件、校验通过才替换，原来那份不会先被毁掉。"""
     if target.exists():
-        tmp = target.with_name(f".{target.name}.partial")
+        tmp = target.with_name(_partial_name(target.name))
         try:
             shutil.copyfile(src, tmp)
             if _sha256(tmp) != _sha256(src):
@@ -163,7 +182,24 @@ def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Valid
     valid.forget(target)
 
 
-def sync_raw(local: Path, dest: Path, today: date, result: Result) -> None:
+def _partial_name(name: str) -> str:
+    return f".{name}{PARTIAL_SUFFIX}"
+
+
+def _clean_partials(dest: Path, now: datetime) -> None:
+    """只清程序自己建的临时文件（.日期_时间_QueryID.xml.ibkr-backup-partial），而且要超过一小时，
+    别的以点开头的文件一律不动。"""
+    for p in dest.iterdir():
+        name = p.name
+        if not (name.startswith(".") and name.endswith(PARTIAL_SUFFIX)):
+            continue
+        if raw.parse_name(name[1:-len(PARTIAL_SUFFIX)]) is None or not p.is_file():
+            continue
+        if now.timestamp() - p.stat().st_mtime > STALE_PARTIAL_SECONDS:
+            p.unlink(missing_ok=True)
+
+
+def sync_raw(local: Path, dest: Path, today: date | datetime, result: Result) -> None:
     """把该留的 XML 复制到 dest，再只按 dest 里文件本身的情况清理 dest。
 
     - 目的地那份是完整的报表，就不再动它，本机同名文件变了（比如被截断）也不覆盖。
@@ -171,9 +207,10 @@ def sync_raw(local: Path, dest: Path, today: date, result: Result) -> None:
     - 清理时每组（月份 + Query）要留的那份必须是目的地里读得出的完整报表；一份都没有就整组不删。
     - 只要这次有一份没复制成功，就不删任何东西。
     """
+    now = today if isinstance(today, datetime) else datetime.combine(today, datetime.min.time())
+    today = now.date()
     dest.mkdir(exist_ok=True)
-    for stale in dest.glob(".*.partial"):
-        stale.unlink(missing_ok=True)
+    _clean_partials(dest, now)
     mine, theirs = raw.xml_files(local), raw.xml_files(dest)
     valid = _Validity()
 
@@ -214,12 +251,39 @@ def _prepare(dest: Path) -> None:
         raise BackupError(f"{dest} 不存在（NAS 共享挂载了吗？）")
 
 
+@contextmanager
+def exclusive(data_dir: Path, timeout: float | None = None):
+    """同一份数据同时只跑一个备份、恢复或 raw 清理。锁文件在本机数据目录里（不放 NAS 上，
+    SMB 上的文件锁不可靠）；定时和手动的重叠时，后来的那个等前一个做完再开始。"""
+    timeout = LOCK_TIMEOUT_SECONDS if timeout is None else timeout
+    data_dir.mkdir(parents=True, exist_ok=True)
+    fh = open(data_dir / LOCK_NAME, "a+")
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise BackupError(f"另一次备份、恢复或清理还在进行（等了 {timeout:g} 秒），这次不做") from None
+                time.sleep(0.1)
+        yield
+    finally:
+        fh.close()  # 关闭就释放锁
+
+
 def run(dests: list[Path], *, keep: int, now: datetime | None = None,
-        db_path: Path | None = None, raw_dir: Path | None = None) -> dict[str, Result]:
-    """先在本机临时文件夹做好并检查数据库快照，再分别写到每个目的地。一个目的地出任何错都不影响别的。"""
-    now = now or datetime.now()
+        db_path: Path | None = None, raw_dir: Path | None = None,
+        lock_timeout: float | None = None) -> dict[str, Result]:
+    """先在本机临时文件夹做好并检查数据库快照，再分别写到每个目的地。一个目的地出任何错都不影响别的。
+    整个过程拿着数据目录的锁，和别的备份、恢复、raw 清理串行。"""
     db_path = db_path or settings.db_path
-    raw_dir = raw_dir or settings.raw_dir
+    with exclusive(db_path.parent, lock_timeout):
+        return _run(dests, keep=keep, now=now or datetime.now(), db_path=db_path, raw_dir=raw_dir or settings.raw_dir)
+
+
+def _run(dests: list[Path], *, keep: int, now: datetime, db_path: Path, raw_dir: Path) -> dict[str, Result]:
     stamp = now.strftime("%Y%m%d-%H%M%S")
     results: dict[str, Result] = {}
     with tempfile.TemporaryDirectory(prefix="ibkr-dashboard-backup-") as tmp:
@@ -235,11 +299,11 @@ def run(dests: list[Path], *, keep: int, now: datetime | None = None,
                 continue
             res.reached = True
             try:
-                res.snapshot = _publish(staged, manifest, dest, stamp, keep, now)
+                res.snapshot = _publish(staged, manifest, dest, stamp, keep, now, res)
             except (BackupError, OSError) as exc:
                 res.errors.append(f"数据库快照：{exc}")
             try:
-                sync_raw(raw_dir, dest / "raw", now.date(), res)
+                sync_raw(raw_dir, dest / "raw", now, res)
             except (BackupError, OSError) as exc:
                 res.errors.append(f"raw：{exc}")
     return results
@@ -284,12 +348,15 @@ def _check_db(path: Path) -> None:
     conn = sqlite3.connect(_readonly_uri(path), uri=True)
     try:
         result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        has_tables = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchone() is not None
     except sqlite3.DatabaseError as exc:
         raise BackupError(f"解出的 {DB_NAME} 打不开：{exc}") from None
     finally:
         conn.close()
     if result != "ok":
         raise BackupError(f"解出的 {DB_NAME} 完整性检查没通过：{result}")
+    if not has_tables:
+        raise BackupError(f"解出的 {DB_NAME} 里没有任何表（可能是旧版从带 # 的路径备份出的空库），不能用来恢复")
 
 
 def unpack(snapshot: Path, into: Path) -> Path:
@@ -306,29 +373,77 @@ def unpack(snapshot: Path, into: Path) -> Path:
     return into / DB_NAME
 
 
-def restore(snapshot: Path, db_path: Path, now: datetime | None = None) -> Path:
+class RestoreError(BackupError):
+    """换库没完成。aside 是旧库留底的位置（可能已经挪回去了），message 里写了现在的状态和该怎么做。"""
+
+    def __init__(self, message: str, aside: Path):
+        super().__init__(message)
+        self.aside = aside
+
+
+def restore(snapshot: Path, db_path: Path, now: datetime | None = None,
+            lock_timeout: float | None = None) -> Path:
     """用快照替换 db_path。先停掉服务再用。
 
     旧数据库连同旁边的 -journal、-wal、-shm 一起改名留底：只换主库的话，旧库崩溃时留下的
     -journal 会在第一次打开时被 SQLite 当成要回滚的日志，写进恢复出来的库里。
+    换的过程中任何一步出错，都把已经挪走的文件挪回原位；挪不回去时，错误里写明留底在哪、怎么手动放回。
     返回留底文件的前缀路径（旧库是这个路径本身，日志文件在它后面加同样的后缀）。"""
+    with exclusive(db_path.parent, lock_timeout):
+        return _restore(snapshot, db_path, now or datetime.now())
+
+
+def _restore(snapshot: Path, db_path: Path, now: datetime) -> Path:
     problems = verify(snapshot)
     if problems:
         raise BackupError(f"{snapshot}：{'，'.join(problems)}")
-    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    stamp = now.strftime("%Y%m%d-%H%M%S")
     aside = db_path.with_name(f"{db_path.name}.before-restore-{stamp}")
     if any(Path(f"{aside}{suffix}").exists() for suffix in ("", *SIDECARS)):
         raise BackupError(f"{aside} 已经存在")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=db_path.parent) as tmp:
-        fresh = unpack(snapshot, Path(tmp))
-        for suffix in ("", *SIDECARS):
-            old = Path(f"{db_path}{suffix}")
-            if old.exists():
-                os.replace(old, f"{aside}{suffix}")
-        os.replace(fresh, db_path)
-    _check_db(db_path)
+        fresh = unpack(snapshot, Path(tmp))  # 已核对校验值、完整性和非空
+        moved: list[tuple[Path, Path]] = []
+        placed = False
+        try:
+            for suffix in ("", *SIDECARS):
+                old = Path(f"{db_path}{suffix}")
+                if old.exists():
+                    target = Path(f"{aside}{suffix}")
+                    os.replace(old, target)
+                    moved.append((old, target))
+            os.replace(fresh, db_path)
+            placed = True
+            _check_db(db_path)
+        except (BackupError, OSError, sqlite3.Error) as exc:
+            _undo_restore(db_path, moved, placed, aside, exc)
     return aside
+
+
+def _undo_restore(db_path: Path, moved: list[tuple[Path, Path]], placed: bool, aside: Path, cause: Exception):
+    """把换库前挪走的文件放回原位。放不回去的，告诉用户留底在哪、怎么手动放回。"""
+    stuck = []
+    if placed:
+        try:
+            os.replace(db_path, db_path.with_name(f"{aside.name}.restored-but-failed"))
+        except OSError:
+            pass
+    for original, target in reversed(moved):
+        try:
+            if original.exists():
+                raise OSError(f"{original} 已经有文件")
+            os.replace(target, original)
+        except OSError as exc:
+            stuck.append((original, target, exc))
+    if not stuck:
+        raise RestoreError(f"换库没成功（{cause}），原来的库和日志文件都已放回 {db_path}，什么都没变", aside) from cause
+    lines = [f"换库没成功（{cause}），而且有文件没能放回原位。现在 {db_path} 可能不存在，"
+             f"不要启动服务（它会在那里新建一个空库）。原来的文件留底在："]
+    for original, target, exc in stuck:
+        lines.append(f"  {target}  →  应该放回 {original}（{exc}）")
+    lines.append("请手动把它们改回原来的名字（比如 mv 留底文件 原文件名），确认后再启动服务")
+    raise RestoreError("\n".join(lines), aside) from cause
 
 
 def main(argv: list[str] | None = None) -> int:

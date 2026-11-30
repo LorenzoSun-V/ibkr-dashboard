@@ -39,7 +39,7 @@ def parse_name(name: str) -> tuple[date, str] | None:
 
 def is_valid(path: Path) -> bool:
     """能用来恢复的报表：网页能读出 NAV，而且每个账户都通过记账接口的完整性检查
-    （section 齐全、NAV 和资金流水的必需字段都在、Change in NAV 对得上）。
+    （有账户 ID、section 齐全、NAV 和资金流水的必需字段都在、Change in NAV 对得上）。
     只有 NAV、缺 CashTransactions 的报表重放后，算盘拿不到这份报表的净值和资金流水，不算。"""
     try:
         text = path.read_text(encoding="utf-8")
@@ -47,8 +47,10 @@ def is_valid(path: Path) -> bool:
         records = ledger.parse_records(text)
     except Exception:  # noqa: BLE001  截断的文件、错误页、编码问题都算不能用
         return False
-    return (any(st.nav for st in statements) and bool(records)
-            and all(not r.problems for r in records))
+    # 没有 accountId 的报表重放时写不进任何账户（0 条报表），不能拿来顶替同月的好报表
+    return (bool(statements) and all(st.account_id.strip() for st in statements)
+            and any(st.nav for st in statements) and bool(records)
+            and all(r.account_id.strip() and not r.problems for r in records))
 
 
 def plan(names: Iterable[str], today: date, valid: Callable[[str], bool]) -> set[str]:
@@ -100,7 +102,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true", help="真删；不加只列出")
     args = ap.parse_args(argv)
 
-    doomed = prune(settings.raw_dir, apply=args.apply)
+    from .backup import BackupError, exclusive  # 和备份共用一把锁：备份复制 raw 时不清理
+    try:
+        with exclusive(settings.db_path.parent):
+            doomed = prune(settings.raw_dir, apply=args.apply)
+    except BackupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     for p in doomed:
         print(("已删 " if args.apply else "会删 ") + p.name)
     total = len(xml_files(settings.raw_dir))

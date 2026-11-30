@@ -312,7 +312,7 @@ def test_bad_backup_copy_of_the_same_size_is_replaced_and_not_kept_as_archive(da
     assert res.copied == ["20261001_091000_111.xml"]
     assert (dest / "raw" / "20261001_091000_111.xml").read_text(encoding="utf-8") == GOOD
     assert res.removed == ["20261002_091000_111.xml"]  # 换好以后，同月较晚那份才可以清掉
-    assert not list((dest / "raw").glob(".*.partial"))
+    assert not list((dest / "raw").glob(".*partial*"))
 
 
 def test_destination_cleanup_keeps_the_good_file_when_the_earliest_is_bad(data, tmp_path):
@@ -349,7 +349,7 @@ def test_failed_replacement_keeps_the_old_copy(data, tmp_path, monkeypatch):
     res = backup.run([dest], keep=5, now=NOW)[str(dest)]
     assert res.errors and res.copied == []
     assert old.read_text(encoding="utf-8") == GOOD[:300]  # 原来那份没被先毁掉
-    assert not list((dest / "raw").glob(".*.partial"))
+    assert not list((dest / "raw").glob(".*partial*"))
 
 
 def _sqlite_hot_journal(db: Path) -> None:
@@ -436,7 +436,8 @@ def test_database_path_with_special_characters(tmp_path, monkeypatch):
         res = backup.run([dest], keep=5, now=NOW, db_path=db, raw_dir=folder / "raw")[str(dest)]
         assert res.errors == []
         assert _rows(backup.unpack(res.snapshot, folder / "restore")) == ["real"]
-        assert sorted(p.name for p in folder.iterdir()) == sorted([name, "dest", "restore"])  # 没在别处建空库
+        made = sorted(p.name for p in folder.iterdir() if p.name != backup.LOCK_NAME)
+        assert made == sorted([name, "dest", "restore"])  # 没在别处建空库
 
 
 def test_empty_database_is_not_a_backup(tmp_path):
@@ -512,3 +513,217 @@ def test_local_backups_folder_in_the_project_is_created(data, monkeypatch, tmp_p
     results = backup.run([local, nas], keep=5, now=NOW)
     assert results[str(local)].snapshot.exists()
     assert "不存在" in results[str(nas)].errors[0] and not nas.exists()
+
+
+# ---------- 第二轮审查补的情况 ----------
+
+def _snap(data, dest, when):
+    return backup.run([dest], keep=60, now=when)[str(dest)]
+
+
+def test_unreadable_snapshot_is_not_deleted_or_counted(data, tmp_path, monkeypatch):
+    import os
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    old = _snap(data, dest, datetime(2026, 11, 1, 12, 40)).snapshot
+    os.utime(old, (0, 0))  # 很旧，超过一小时
+    real_zip = zipfile.ZipFile
+
+    def zf(file, *a, **k):
+        if Path(file) == old:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_zip(file, *a, **k)
+    monkeypatch.setattr(backup.zipfile, "ZipFile", zf)
+    res = backup.run([dest], keep=1, now=datetime(2026, 11, 2, 12, 40))[str(dest)]
+    assert old.exists()
+    assert any("读不了" in e for e in res.errors)
+    assert res.snapshot.exists()
+
+
+def test_zip_with_manifest_but_no_database_is_not_counted(data, tmp_path):
+    import json, os
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    good = _snap(data, dest, datetime(2026, 11, 1, 12, 40)).snapshot
+    hollow = dest / "ibkr-dashboard-20261101-234000.zip"
+    with zipfile.ZipFile(good) as src, zipfile.ZipFile(hollow, "w") as zf:
+        zf.writestr("manifest.json", src.read("manifest.json"))  # 清单在，数据库不在
+    os.utime(hollow, (0, 0))
+    third = backup.run([dest], keep=2, now=datetime(2026, 11, 2, 12, 40))[str(dest)].snapshot
+    assert good.exists() and third.exists()
+    assert not hollow.exists()  # 不算一份，过期后当坏包清掉
+
+
+def test_second_backup_waits_for_the_first(data, tmp_path):
+    import threading, time
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    done = []
+    with backup.exclusive(data):
+        t = threading.Thread(target=lambda: done.append(backup.run([dest], keep=5, now=NOW)))
+        t.start()
+        time.sleep(0.5)
+        assert done == [] and list(dest.iterdir()) == []  # 第一轮还拿着锁，第二轮什么都没碰
+    t.join(5)
+    assert done and done[0][str(dest)].snapshot.exists()
+
+
+def test_backup_gives_up_when_another_one_runs_too_long(data, tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with backup.exclusive(data):
+        with pytest.raises(backup.BackupError, match="还在进行"):
+            backup.run([dest], keep=5, now=NOW, lock_timeout=0.2)
+    assert list(dest.iterdir()) == []
+
+
+def test_overlapping_runs_cannot_delete_each_others_raw_copies(data, tmp_path, monkeypatch):
+    """审查里的场景：第一轮判定目标不存在后停住，第二轮复制并清理，第一轮再写入失败并清理。
+    有锁以后第二轮要等第一轮整个做完，所以这个交错不会发生，同月至少留一份读得出的。"""
+    import threading
+    _xml(data / "raw", "20261001_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261002_091000_111.xml")
+    paused, resume = threading.Event(), threading.Event()
+    real_copy = backup._copy_checked
+    calls = []
+
+    def copy(src, target, **k):
+        calls.append(threading.current_thread().name)
+        if threading.current_thread().name == "first":
+            paused.set()
+            resume.wait(5)
+            raise OSError("NAS 断开")
+        return real_copy(src, target, **k)
+    monkeypatch.setattr(backup, "_copy_checked", copy)
+    first = threading.Thread(target=lambda: backup.run([dest], keep=5, now=NOW), name="first")
+    first.start()
+    assert paused.wait(5)
+    second = threading.Thread(target=lambda: backup.run([dest], keep=5, now=NOW), name="second")
+    second.start()
+    second.join(0.5)
+    assert second.is_alive()  # 在等锁
+    resume.set()
+    first.join(5)
+    second.join(5)
+    assert calls == ["first", "second"]
+    left = list((dest / "raw").iterdir())
+    assert left and all(raw.is_valid(p) for p in left)
+
+
+def test_raw_prune_command_waits_for_backup(data, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(backup, "LOCK_TIMEOUT_SECONDS", 0.2)
+    _xml(data / "raw", "20200101_091000_111.xml")
+    _xml(data / "raw", "20200102_091000_111.xml")
+    with backup.exclusive(data):
+        assert raw.main(["prune", "--apply"]) == 1
+    assert (data / "raw" / "20200102_091000_111.xml").exists()
+    assert raw.main(["prune", "--apply"]) == 0
+    assert not (data / "raw" / "20200102_091000_111.xml").exists()
+
+
+def test_failed_swap_puts_the_old_database_back(data, tmp_path, monkeypatch):
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO t VALUES ('newer')")
+    conn.commit()
+    conn.close()
+    Path(f"{db}-journal").write_bytes(b"")  # 旁边还有个日志文件
+    real_replace = backup.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == db and ".restore-" in str(src):
+            raise OSError(5, "Input/output error")
+        return real_replace(src, dst)
+    monkeypatch.setattr(backup.os, "replace", replace)
+    with pytest.raises(backup.RestoreError, match="已放回"):
+        backup.restore(snap, db, now=datetime(2026, 12, 1, 9, 0))
+    assert _rows(db) == ["committed", "newer"]
+    assert Path(f"{db}-journal").exists()
+    assert not list(data.glob("ibkr.db.before-restore-*"))
+
+
+def test_failed_swap_that_cannot_be_undone_says_where_the_old_database_is(data, tmp_path, monkeypatch):
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    real_replace = backup.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == db:  # 换上新库和挪回旧库都失败
+            raise OSError(5, "Input/output error")
+        return real_replace(src, dst)
+    monkeypatch.setattr(backup.os, "replace", replace)
+    with pytest.raises(backup.RestoreError) as err:
+        backup.restore(snap, db, now=datetime(2026, 12, 1, 9, 0))
+    aside = data / "ibkr.db.before-restore-20261201-090000"
+    assert err.value.aside == aside and aside.exists()
+    assert str(aside) in str(err.value) and "不要启动服务" in str(err.value)
+
+
+def test_restore_command_prints_where_the_old_database_is_on_failure(data, tmp_path, monkeypatch, capsys):
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    real_replace = backup.os.replace
+    monkeypatch.setattr(backup.os, "replace",
+                        lambda s, d: (_ for _ in ()).throw(OSError(5, "I/O")) if Path(d) == db else real_replace(s, d))
+    assert backup.main(["restore", str(snap)]) == 1
+    err = capsys.readouterr().err
+    assert "before-restore-" in err
+
+
+def test_report_without_account_id_is_not_complete(tmp_path):
+    no_id = GOOD.replace('accountId="U0000038"', 'accountId=""', 1)
+    assert no_id != GOOD
+    assert not raw.is_valid(_xml(tmp_path, "noid.xml", no_id))
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    _xml(folder, "20261001_091000_111.xml", no_id)
+    _xml(folder, "20261002_091000_111.xml")
+    raw.prune(folder, TODAY, apply=True)
+    assert [p.name for p in folder.iterdir()] == ["20261002_091000_111.xml"]
+
+
+def test_restore_refuses_an_empty_database_snapshot(data, tmp_path):
+    """旧版从带 # 的路径备份出的空库：校验值对得上，但不能拿来恢复。"""
+    import hashlib, json
+    empty = tmp_path / "empty.db"
+    conn = sqlite3.connect(empty)
+    conn.execute("PRAGMA user_version = 1")  # 让文件真的写出来
+    conn.close()
+    body = empty.read_bytes()
+    z = tmp_path / "old-empty.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("ibkr.db", body)
+        zf.writestr("manifest.json", json.dumps({"files": {"ibkr.db": hashlib.sha256(body).hexdigest()}}))
+    assert backup.verify(z) == []
+    with pytest.raises(backup.BackupError, match="没有任何表"):
+        backup.restore(z, data / "ibkr.db")
+    assert _rows(data / "ibkr.db") == ["committed"]
+    assert not list(data.glob("ibkr.db.before-restore-*"))
+
+
+def test_only_our_own_stale_partials_are_cleaned(data, tmp_path):
+    import os
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    mine_old = dest / "raw" / f".20261120_091000_111.xml{backup.PARTIAL_SUFFIX}"
+    mine_new = dest / "raw" / f".20261121_091000_111.xml{backup.PARTIAL_SUFFIX}"
+    note = dest / "raw" / ".manual-note.partial"
+    other = dest / "raw" / f".notes{backup.PARTIAL_SUFFIX}"
+    for p in (mine_old, mine_new, note, other):
+        p.write_text("x")
+    os.utime(mine_old, (0, 0))
+    os.utime(mine_new, (NOW.timestamp() - 60,) * 2)  # 一分钟前建的，可能还在用
+    os.utime(note, (0, 0))
+    os.utime(other, (0, 0))
+    backup.run([dest], keep=5, now=NOW)
+    assert not mine_old.exists()
+    assert mine_new.exists() and note.exists() and other.exists()
