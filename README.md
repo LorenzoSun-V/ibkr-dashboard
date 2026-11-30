@@ -260,13 +260,14 @@ launchctl kickstart -k gui/$(id -u)/com.ibkr-dashboard.server
 
 **不要把 `data/` 直接放进同步文件夹**，同步工具可能在写入一半时复制数据库。备份是这样做的：
 
-- 数据库用 SQLite 自带的在线备份复制到本机临时文件夹，检查完整性，再写成目的地里的一个 `ibkr-dashboard-日期-时间.zip`（里面是 `ibkr.db` 和记录校验值的 `manifest.json`），写完再核对一遍。每个目的地保留最近 `BACKUP_KEEP` 份（默认 60 份，约一个月）。
-- 原始 XML 不进 zip，而是增量复制到目的地的 `raw/` 文件夹：每次只复制那边还没有的，复制完核对校验值。目的地的 `raw/` 按下面的保留规则单独清理，只看文件名里的日期，**不跟着本机删**，所以本机 `data/raw` 被误删时备份那份还在。
+- 数据库用 SQLite 自带的在线备份复制到本机临时文件夹，检查完整性，再写成目的地里的一个 `ibkr-dashboard-日期-时间.zip`（里面是 `ibkr.db` 和记录校验值的 `manifest.json`），写完再核对一遍。每个目的地保留最近 `BACKUP_KEEP` 份（默认 60 份）。这是按份数算的：每天两次，60 份约一个月，30 份约半个月；手动跑的备份也占一份。只有写完的快照才计入份数，中途断掉留下的半个 zip 不占名额，超过一小时会被清掉。
+- 原始 XML 不进 zip，而是增量复制到目的地的 `raw/` 文件夹：每次只复制那边还没有的，复制完核对校验值。目的地已有的完整副本**不会被本机的同名文件覆盖**；目的地那份坏了、本机那份完整时才替换，而且先写到临时文件、校验通过才换上。
+- 目的地的 `raw/` 按下面的保留规则单独清理，只看那边文件本身，**不跟着本机删**，所以本机 `data/raw` 被误删或改坏时备份那份还在。每个月要留的那份必须是目的地里读得出的完整报表，一份都没有就整月不删；这次有文件没复制成功，就什么都不删。
 - 一个目的地失败（比如 NAS 没挂载）不影响别的，日志里记一条 `error:`。
 
 ### 设置目的地
 
-在 `.env` 里写（文件夹要先建好；NAS 的挂载方式和算盘一样，在 Finder 里 ⌘K 连 SMB 共享，加进登录项开机自动挂载）：
+在 `.env` 里写。项目目录里的本机目的地（`backups`）第一次备份时会自动建；NAS 上的文件夹要先自己建好，没挂载时程序不会在本机凭空建出 `/Volumes/...`。NAS 的挂载方式和算盘一样，在 Finder 里 ⌘K 连 SMB 共享，加进登录项开机自动挂载：
 
 ```ini
 BACKUP_DIRS=backups,/Volumes/service/ibkr-dashboard
@@ -287,7 +288,7 @@ cat ~/Library/Logs/ibkr-dashboard/backup.log
 每份 XML 都含完整的 365 天，相邻两天的几乎一样，所以不用全留：
 
 - 最近 30 天的全部保留，方便按天重放。
-- 更早的，每个 Query 每个月只留最早的一份，而且要能解析出带 NAV 的报表；最早那份是坏的就留下一份，整个月都是坏的就整月都留。
+- 更早的，每个 Query 每个月只留最早的一份**完整的报表**：网页能读出 NAV，而且通过记账接口的完整性检查（section 齐全、NAV 和资金流水的必需字段都在、Change in NAV 对得上），也就是重放后算盘能拿到这份报表的净值和资金流水。最早那份不完整就往后找，整个月都没有完整的就整月都留（比如 Query 还没勾全 section 时拉的那些月份）。
 - 不是程序存的文件（文件名不是 `日期_时间_QueryID.xml`）一律不动。
 
 本机默认不清理。先看看会删哪些，确认没问题再真删：
@@ -301,10 +302,17 @@ cat ~/Library/Logs/ibkr-dashboard/backup.log
 
 ### 从备份恢复数据库
 
-1. 停服务：`launchctl bootout "gui/$(id -u)/com.ibkr-dashboard.server"`。
-2. 把现在的 `data/ibkr.db` 改名留底。
-3. 核对并解开某份快照：`.venv/bin/python -m app.backup unpack /Volumes/service/ibkr-dashboard/ibkr-dashboard-日期-时间.zip --into /tmp/ibkr-restore`（校验不过的快照不会解开），再把解出的 `ibkr.db` 放回 `data/`。
-4. 重新运行 `deploy/install-macos.sh`。
+1. 停掉所有会写数据库的进程：服务和备份任务都卸掉（`deploy/install-macos.sh uninstall`），也不要同时手动跑 `app.fetch`。
+2. 恢复：
+
+   ```bash
+   .venv/bin/python -m app.backup restore /Volumes/service/ibkr-dashboard/ibkr-dashboard-日期-时间.zip
+   ```
+
+   它先核对快照的校验值和数据库本身，坏的不会用；然后把现在的 `data/ibkr.db` **连同旁边的 `ibkr.db-journal`、`ibkr.db-wal`、`ibkr.db-shm`** 一起改名为 `ibkr.db.before-restore-日期-时间*` 留底，再换上快照里的库。不要只手动换主库：旧库崩溃时留下的 `-journal` 会在第一次打开时被 SQLite 当成要回滚的日志写进新库，读出来的是备份之后的数据，完整性检查还照样通过。
+3. 重新运行 `deploy/install-macos.sh`。
+
+只想看看某份快照里有什么、不动现在的库，用 `.venv/bin/python -m app.backup unpack 快照.zip --into 一个新的空文件夹`。
 
 密钥哈希在数据库里，所以恢复后算盘那边的密钥照常能用。快照之后才拉到的数据，重新拉取一次就能补上；超过 365 天的，从备份的 `raw/` 里把对应的 XML 拷回 `data/raw/`，再用 `python -m app.fetch --file` 导入。`.env`（Token、Query ID）不在备份里，丢了去 IBKR 后台重新生成。
 

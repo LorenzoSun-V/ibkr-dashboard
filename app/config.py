@@ -37,7 +37,7 @@ class Settings:
         ROOT / d.strip() for d in os.getenv("BACKUP_DIRS", "backups").split(",") if d.strip()
     ])
     backup_keep: int = int(os.getenv("BACKUP_KEEP", "60") or "60")
-    # 1：每次拉取成功后按规则清理 data/raw（最近 30 天全留，更早的每个 Query 每月留一份）
+    # 1：每次拉取成功后按规则清理 data/raw（最近 30 天全留，更早的每个 Query 每月留最早一份完整的报表）
     raw_prune_after_fetch: bool = os.getenv("RAW_PRUNE_AFTER_FETCH") == "1"
 
 

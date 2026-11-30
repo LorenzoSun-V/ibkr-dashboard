@@ -32,7 +32,7 @@ fi
 
 PY="$ROOT/.venv/bin/python"
 [ -x "$PY" ] || { echo "找不到 $PY：先按 README「二、安装」建好虚拟环境"; exit 1; }
-mkdir -p "$LOGS" "$HOME/Library/LaunchAgents"
+mkdir -p "$LOGS" "$HOME/Library/LaunchAgents" "$ROOT/backups"  # backups/：默认的本机备份目的地
 
 # 硬盘没挂载时不启动，挂上后再启动；退出后 30 秒再拉起，避免反复失败刷日志
 cat > "$PLIST" <<PLIST

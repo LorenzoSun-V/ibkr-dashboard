@@ -1,4 +1,4 @@
-"""data/raw 里原始 Flex XML 的保留规则：最近 30 天全留，更早的每个 Query 每月留最早一份能解析的。
+"""data/raw 里原始 Flex XML 的保留规则：最近 30 天全留，更早的每个 Query 每月留最早一份完整的报表。
 
     python -m app.raw prune           # 只列出会删哪些，不删
     python -m app.raw prune --apply   # 真删
@@ -8,7 +8,7 @@
 所以更早的每月留一份就能保住全部历史；最近 30 天全留，方便按天重放。
 
 只认程序自己存的文件名（日期_时间_QueryID.xml），别的文件一律不动。
-同一组（月份 + Query）里一份都解析不了时，整组都留着。
+同一组（月份 + Query）里一份完整的都没有时，整组都留着。
 """
 import argparse
 import re
@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import ledger
 from .config import settings
 from .parser import parse_flex_xml
 
@@ -37,12 +38,17 @@ def parse_name(name: str) -> tuple[date, str] | None:
 
 
 def is_valid(path: Path) -> bool:
-    """读得出至少一个带 NAV 的报表，才算能用来恢复。"""
+    """能用来恢复的报表：网页能读出 NAV，而且每个账户都通过记账接口的完整性检查
+    （section 齐全、NAV 和资金流水的必需字段都在、Change in NAV 对得上）。
+    只有 NAV、缺 CashTransactions 的报表重放后，算盘拿不到这份报表的净值和资金流水，不算。"""
     try:
-        statements = parse_flex_xml(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        statements = parse_flex_xml(text)
+        records = ledger.parse_records(text)
     except Exception:  # noqa: BLE001  截断的文件、错误页、编码问题都算不能用
         return False
-    return any(st.nav for st in statements)
+    return (any(st.nav for st in statements) and bool(records)
+            and all(not r.problems for r in records))
 
 
 def plan(names: Iterable[str], today: date, valid: Callable[[str], bool]) -> set[str]:
@@ -90,7 +96,7 @@ def prune(folder: Path, today: date | None = None, *, apply: bool = False) -> li
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="按规则清理 data/raw 里的原始 XML")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("prune", help="最近 30 天全留，更早的每个 Query 每月留最早一份能解析的")
+    p = sub.add_parser("prune", help="最近 30 天全留，更早的每个 Query 每月留最早一份完整的报表")
     p.add_argument("--apply", action="store_true", help="真删；不加只列出")
     args = ap.parse_args(argv)
 

@@ -270,3 +270,245 @@ def test_raw_backup_deletes_nothing_when_a_copy_fails(data, tmp_path, monkeypatc
     res = backup.run([dest], keep=5, now=NOW)[str(dest)]
     assert res.errors and res.removed == []
     assert (dest / "raw" / "20261002_091000_111.xml").exists()
+
+
+# ---------- 第一轮审查补的情况 ----------
+
+NAV_ONLY = GOOD[:GOOD.index("<CashTransactions>")] + GOOD[GOOD.index("</CashTransactions>") + len("</CashTransactions>"):]
+
+
+def test_nav_only_report_is_not_kept_as_the_monthly_archive(tmp_path):
+    """较早一份有 NAV 但缺 CashTransactions，较晚一份完整：月归档要留完整的那份。"""
+    assert raw.is_valid(_xml(tmp_path, "full.xml"))
+    assert not raw.is_valid(_xml(tmp_path, "navonly.xml", NAV_ONLY))
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    _xml(folder, "20261001_091000_111.xml", NAV_ONLY)
+    _xml(folder, "20261002_091000_111.xml")
+    raw.prune(folder, TODAY, apply=True)
+    assert [p.name for p in folder.iterdir()] == ["20261002_091000_111.xml"]
+
+
+def test_truncated_local_file_does_not_overwrite_a_good_backup(data, tmp_path):
+    local = _xml(data / "raw", "20261120_091000_111.xml")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    backup.run([dest], keep=5, now=NOW)
+    local.write_text(GOOD[:300], encoding="utf-8")  # 本机这份坏了
+    res = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert res.copied == [] and res.errors == []
+    assert (dest / "raw" / "20261120_091000_111.xml").read_text(encoding="utf-8") == GOOD
+
+
+def test_bad_backup_copy_of_the_same_size_is_replaced_and_not_kept_as_archive(data, tmp_path):
+    """目的地的坏副本和本机同样大小：要查出来、换成好的，而且不能因为它删掉同月另一份好文件。"""
+    _xml(data / "raw", "20261001_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261001_091000_111.xml", "x" * len(GOOD.encode()))
+    _xml(dest / "raw", "20261002_091000_111.xml")
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.errors == []
+    assert res.copied == ["20261001_091000_111.xml"]
+    assert (dest / "raw" / "20261001_091000_111.xml").read_text(encoding="utf-8") == GOOD
+    assert res.removed == ["20261002_091000_111.xml"]  # 换好以后，同月较晚那份才可以清掉
+    assert not list((dest / "raw").glob(".*.partial"))
+
+
+def test_destination_cleanup_keeps_the_good_file_when_the_earliest_is_bad(data, tmp_path):
+    """本机已经没有这些文件，目的地最早那份是坏的：只能留读得出的那份，不能把它删了。"""
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261001_091000_111.xml", GOOD[:300])
+    _xml(dest / "raw", "20261002_091000_111.xml")
+    _xml(dest / "raw", "20261003_091000_111.xml")
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert sorted(res.removed) == ["20261001_091000_111.xml", "20261003_091000_111.xml"]
+    assert raw.is_valid(dest / "raw" / "20261002_091000_111.xml")
+
+
+def test_destination_group_without_a_good_file_is_left_alone(data, tmp_path):
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261001_091000_111.xml", GOOD[:300])
+    _xml(dest / "raw", "20261002_091000_111.xml", NAV_ONLY)
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.removed == []
+    assert len(list((dest / "raw").iterdir())) == 2
+
+
+def test_failed_replacement_keeps_the_old_copy(data, tmp_path, monkeypatch):
+    _xml(data / "raw", "20261120_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    old = _xml(dest / "raw", "20261120_091000_111.xml", GOOD[:300])
+
+    def half(src, dst):
+        Path(dst).write_bytes(Path(src).read_bytes()[:100])
+    monkeypatch.setattr(backup.shutil, "copyfile", half)
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.errors and res.copied == []
+    assert old.read_text(encoding="utf-8") == GOOD[:300]  # 原来那份没被先毁掉
+    assert not list((dest / "raw").glob(".*.partial"))
+
+
+def _sqlite_hot_journal(db: Path) -> None:
+    """模拟写到一半时崩溃：子进程改了一大批页面后直接退出，留下要回滚的 -journal。"""
+    import os
+    pid = os.fork()
+    if pid == 0:
+        conn = sqlite3.connect(db, isolation_level=None)
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE t SET v = 'uncommitted'")
+        conn.execute("INSERT INTO t SELECT 'x' || v FROM t")
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+
+def test_restore_moves_the_old_journal_aside(data, tmp_path):
+    db = data / "ibkr.db"
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO t VALUES (?)", [(f"old{i}",) for i in range(20000)])
+    conn.commit()
+    conn.close()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE t SET v = 'after the backup'")
+    conn.commit()
+    conn.close()
+    _sqlite_hot_journal(db)
+    assert Path(f"{db}-journal").stat().st_size > 0
+
+    aside = backup.restore(snap, db, now=datetime(2026, 12, 1, 9, 0))
+    assert not Path(f"{db}-journal").exists()
+    assert Path(f"{aside}-journal").exists() and aside.exists()
+    rows = _rows(db)
+    assert rows[0] == "committed" and "after the backup" not in rows and len(rows) == 20001
+
+
+def test_restore_refuses_a_bad_snapshot_and_leaves_the_database(data, tmp_path):
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("ibkr.db", b"junk")
+    with pytest.raises(backup.BackupError):
+        backup.restore(bad, data / "ibkr.db")
+    assert _rows(data / "ibkr.db") == ["committed"]
+
+
+def test_interrupted_zip_does_not_take_a_slot(data, tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    first = backup.run([dest], keep=2, now=datetime(2026, 11, 1, 12, 40))[str(dest)].snapshot
+    partial = dest / "ibkr-dashboard-20261101-234000.zip"
+    with zipfile.ZipFile(first) as src, zipfile.ZipFile(partial, "w") as zf:
+        zf.writestr("ibkr.db", src.read("ibkr.db"))  # 写清单前中断
+    third = backup.run([dest], keep=2, now=datetime(2026, 11, 2, 12, 40))[str(dest)].snapshot
+    assert first.exists() and third.exists()
+    assert partial.exists()  # 还不到一小时，可能正在写，先不删
+
+
+def test_old_interrupted_zip_is_cleaned_up(data, tmp_path):
+    import os
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    partial = dest / "ibkr-dashboard-20261101-234000.zip"
+    partial.write_bytes(b"PK\x03\x04 cut short")
+    os.utime(partial, (0, 0))
+    backup.run([dest], keep=2, now=NOW)
+    assert not partial.exists()
+
+
+def test_database_path_with_special_characters(tmp_path, monkeypatch):
+    for name in ("db#history.sqlite", "db?x=1.sqlite", "db%20.sqlite"):
+        folder = tmp_path / name.replace(".", "_")
+        folder.mkdir()
+        db = folder / name
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('real')")
+        conn.commit()
+        conn.close()
+        dest = folder / "dest"
+        dest.mkdir()
+        res = backup.run([dest], keep=5, now=NOW, db_path=db, raw_dir=folder / "raw")[str(dest)]
+        assert res.errors == []
+        assert _rows(backup.unpack(res.snapshot, folder / "restore")) == ["real"]
+        assert sorted(p.name for p in folder.iterdir()) == sorted([name, "dest", "restore"])  # 没在别处建空库
+
+
+def test_empty_database_is_not_a_backup(tmp_path):
+    db = tmp_path / "empty.db"
+    sqlite3.connect(db).close()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(backup.BackupError):
+        backup.run([dest], keep=5, now=NOW, db_path=db, raw_dir=tmp_path / "raw")
+
+
+def test_destination_that_cannot_be_checked_does_not_stop_the_others(data, tmp_path, monkeypatch):
+    broken = tmp_path / "nas"
+    good = tmp_path / "local"
+    good.mkdir()
+    real_is_dir = Path.is_dir
+
+    def is_dir(self):
+        if self == broken:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    results = backup.run([broken, good], keep=5, now=NOW)
+    assert "打不开" in results[str(broken)].errors[0]
+    assert results[str(good)].snapshot.exists() and results[str(good)].errors == []
+
+
+def test_destination_that_fails_while_listing_does_not_stop_the_others(data, tmp_path, monkeypatch):
+    broken = tmp_path / "nas"
+    broken.mkdir()
+    good = tmp_path / "local"
+    good.mkdir()
+    real_iterdir = Path.iterdir
+
+    def iterdir(self):
+        if self == broken or broken in self.parents:
+            raise OSError(5, "Input/output error", str(self))
+        return real_iterdir(self)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    results = backup.run([broken, good], keep=5, now=NOW)
+    assert results[str(broken)].errors
+    assert results[str(good)].snapshot.exists() and results[str(good)].errors == []
+
+
+def test_manifest_must_list_the_database(data, tmp_path):
+    for manifest in ('{"files": {}}', '{"files": {"ibkr.db": ""}}', '{}', '[]'):
+        z = tmp_path / "fake.zip"
+        z.unlink(missing_ok=True)
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("ibkr.db", b"not a database")
+            zf.writestr("manifest.json", manifest)
+        assert backup.verify(z), manifest
+        with pytest.raises(backup.BackupError):
+            backup.unpack(z, tmp_path / f"restore{abs(hash(manifest))}")
+
+
+def test_unpack_checks_the_database_itself(tmp_path):
+    import hashlib
+    junk = b"not a database" * 100
+    z = tmp_path / "fake.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("ibkr.db", junk)
+        zf.writestr("manifest.json", '{"files": {"ibkr.db": "%s"}}' % hashlib.sha256(junk).hexdigest())
+    assert backup.verify(z) == []
+    with pytest.raises(backup.BackupError):
+        backup.unpack(z, tmp_path / "restore")
+
+
+def test_local_backups_folder_in_the_project_is_created(data, monkeypatch, tmp_path):
+    monkeypatch.setattr(backup, "ROOT", tmp_path)
+    local = tmp_path / "backups"
+    nas = tmp_path.parent / f"{tmp_path.name}-nas"  # 项目外面、还没挂载
+    results = backup.run([local, nas], keep=5, now=NOW)
+    assert results[str(local)].snapshot.exists()
+    assert "不存在" in results[str(nas)].errors[0] and not nas.exists()
