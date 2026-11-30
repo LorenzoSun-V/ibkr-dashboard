@@ -1,0 +1,109 @@
+"""data/raw 里原始 Flex XML 的保留规则：最近 30 天全留，更早的每个 Query 每月留最早一份能解析的。
+
+    python -m app.raw prune           # 只列出会删哪些，不删
+    python -m app.raw prune --apply   # 真删
+
+程序运行不读 data/raw，但它是数据库之外唯一的历史副本：IBKR 只给最近 365 天，
+数据库坏了或被 bug 改错时，更早的数据只能从旧 XML 重放。每份 XML 都含完整的 365 天，
+所以更早的每月留一份就能保住全部历史；最近 30 天全留，方便按天重放。
+
+只认程序自己存的文件名（日期_时间_QueryID.xml），别的文件一律不动。
+同一组（月份 + Query）里一份都解析不了时，整组都留着。
+"""
+import argparse
+import re
+import sys
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from .config import settings
+from .parser import parse_flex_xml
+
+KEEP_DAYS = 30
+NAME = re.compile(r"^(\d{8})_(\d{6})_(.+)\.xml$")
+
+
+def parse_name(name: str) -> tuple[date, str] | None:
+    """文件名里的日期和 Query ID；不是程序存的文件返回 None。"""
+    m = NAME.match(name)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d").date(), m.group(3)
+    except ValueError:
+        return None
+
+
+def is_valid(path: Path) -> bool:
+    """读得出至少一个带 NAV 的报表，才算能用来恢复。"""
+    try:
+        statements = parse_flex_xml(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  截断的文件、错误页、编码问题都算不能用
+        return False
+    return any(st.nav for st in statements)
+
+
+def plan(names: Iterable[str], today: date, valid: Callable[[str], bool]) -> set[str]:
+    """按规则应该留下的文件名。不认识的文件名不在结果里，调用方也不该删它们。"""
+    cutoff = today - timedelta(days=KEEP_DAYS)
+    keep: set[str] = set()
+    groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for name in names:
+        parsed = parse_name(name)
+        if parsed is None:
+            continue
+        day, qid = parsed
+        if day >= cutoff:
+            keep.add(name)
+        else:
+            groups[(day.strftime("%Y-%m"), qid)].append(name)
+    for members in groups.values():
+        members.sort()  # 文件名以日期时间开头，按名字排就是按时间排
+        first = next((n for n in members if valid(n)), None)
+        if first is None:
+            keep.update(members)  # 没有一份能用：宁可多留
+        else:
+            keep.add(first)
+    return keep
+
+
+def xml_files(folder: Path) -> dict[str, Path]:
+    """文件夹里程序存的 XML，按文件名。"""
+    if not folder.is_dir():
+        return {}
+    return {p.name: p for p in folder.iterdir() if p.is_file() and parse_name(p.name)}
+
+
+def prune(folder: Path, today: date | None = None, *, apply: bool = False) -> list[Path]:
+    """按规则清理一个文件夹，返回要删（apply 时是已删）的文件。"""
+    files = xml_files(folder)
+    keep = plan(files, today or date.today(), lambda n: is_valid(files[n]))
+    doomed = [files[n] for n in sorted(files) if n not in keep]
+    if apply:
+        for p in doomed:
+            p.unlink()
+    return doomed
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="按规则清理 data/raw 里的原始 XML")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("prune", help="最近 30 天全留，更早的每个 Query 每月留最早一份能解析的")
+    p.add_argument("--apply", action="store_true", help="真删；不加只列出")
+    args = ap.parse_args(argv)
+
+    doomed = prune(settings.raw_dir, apply=args.apply)
+    for p in doomed:
+        print(("已删 " if args.apply else "会删 ") + p.name)
+    total = len(xml_files(settings.raw_dir))
+    if args.apply:
+        print(f"删了 {len(doomed)} 个，留下 {total} 个")
+    else:
+        print(f"会删 {len(doomed)} 个，留下 {total - len(doomed)} 个。确认无误后加 --apply 真删")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

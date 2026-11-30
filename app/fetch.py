@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db, ledger
+from . import db, ledger, raw as raw_files
 from .config import settings
 from .flex_client import fetch_statement
 from .parser import parse_flex_xml
@@ -73,6 +73,13 @@ def run_fetch(log=print) -> tuple[bool, str]:
     msg = " | ".join(messages)
     with db.connect() as conn:
         db.log_fetch(conn, ok, msg)
+    if ok and settings.raw_prune_after_fetch:
+        try:
+            removed = raw_files.prune(settings.raw_dir, apply=True)
+            if removed:
+                log(f"按规则清理了 data/raw 里 {len(removed)} 个旧 XML")
+        except OSError as e:
+            log(f"⚠️  清理 data/raw 失败: {e}")
     return ok, msg
 
 

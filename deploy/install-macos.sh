@@ -1,8 +1,12 @@
 #!/bin/bash
-# 用 launchd 让 dashboard 开机自启、退出后自动重启。可以重复运行（更新代码、移动目录后再跑一次）。
+# 用 launchd 让 dashboard 开机自启、退出后自动重启，并每天备份两次。可以重复运行（更新代码、移动目录后再跑一次）。
 #
 #   deploy/install-macos.sh            安装或重新加载
-#   deploy/install-macos.sh uninstall  停止并取消自启
+#   deploy/install-macos.sh uninstall  停止并取消自启和备份（数据和备份都不动）
+#
+# 备份时间默认每天 12:40 和 23:40（Mac 关机时错过的不补跑），可以这样改：
+#   BACKUP_HOUR_1=11 BACKUP_HOUR_2=22 deploy/install-macos.sh
+# 备份到哪里、留几份写在 .env 的 BACKUP_DIRS、BACKUP_KEEP。
 #
 # 日志写在内置硬盘的 ~/Library/Logs/ibkr-dashboard/server.log：项目放在外接硬盘（/Volumes/...）上时，
 # launchd 打不开硬盘上的日志文件，服务会启动失败（launchctl 里显示 78: EX_CONFIG）。
@@ -11,13 +15,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="com.ibkr-dashboard.server"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+BACKUP_LABEL="com.ibkr-dashboard.backup"
+BACKUP_PLIST="$HOME/Library/LaunchAgents/$BACKUP_LABEL.plist"
+BACKUP_HOUR_1="${BACKUP_HOUR_1:-12}"
+BACKUP_HOUR_2="${BACKUP_HOUR_2:-23}"
 LOGS="$HOME/Library/Logs/ibkr-dashboard"
 DOMAIN="gui/$(id -u)"
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+launchctl bootout "$DOMAIN/$BACKUP_LABEL" 2>/dev/null || true
 if [ "${1:-}" = "uninstall" ]; then
-  rm -f "$PLIST"
-  echo "已停止并取消自启"
+  rm -f "$PLIST" "$BACKUP_PLIST"
+  echo "已停止并取消自启和备份"
   exit 0
 fi
 
@@ -45,8 +54,30 @@ PLIST
 plutil -lint "$PLIST" >/dev/null
 launchctl bootstrap "$DOMAIN" "$PLIST"
 
+# 每天两次备份 data/ibkr.db 和 data/raw，目的地见 .env 的 BACKUP_DIRS（app/backup.py）
+cat > "$BACKUP_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$BACKUP_LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>$PY</string><string>-m</string><string>app.backup</string>
+  </array>
+  <key>WorkingDirectory</key><string>$ROOT</string>
+  <key>StartCalendarInterval</key><array>
+    <dict><key>Hour</key><integer>$BACKUP_HOUR_1</integer><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Hour</key><integer>$BACKUP_HOUR_2</integer><key>Minute</key><integer>40</integer></dict>
+  </array>
+  <key>StandardOutPath</key><string>$LOGS/backup.log</string>
+  <key>StandardErrorPath</key><string>$LOGS/backup.log</string>
+</dict></plist>
+PLIST
+plutil -lint "$BACKUP_PLIST" >/dev/null
+launchctl bootstrap "$DOMAIN" "$BACKUP_PLIST"
+
 echo "已安装：$PLIST"
-echo "日志：$LOGS/server.log"
+echo "备份：每天 $BACKUP_HOUR_1:40 和 $BACKUP_HOUR_2:40（$BACKUP_PLIST）"
+echo "日志：$LOGS/server.log、$LOGS/backup.log"
 case "$ROOT" in
   /Volumes/*|"$HOME/Documents"*|"$HOME/Desktop"*|"$HOME/Downloads"*)
     REAL="$("$PY" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
