@@ -44,6 +44,8 @@ DB_NAME = "ibkr.db"
 SIDECARS = ("-journal", "-wal", "-shm")  # SQLite 放在数据库旁边的日志文件
 STALE_PARTIAL_SECONDS = 3600  # 比这更早、还没写完的快照或临时文件算中断留下的，可以清掉
 PARTIAL_SUFFIX = ".ibkr-backup-partial"  # 替换 raw 副本时用的临时文件后缀
+PENDING_SUFFIX = ".ibkr-backup-pending"  # 读回失败、待复核的 raw 副本旁边记预期 SHA-256 的文件
+PENDING = "pending"
 LOCK_NAME = ".backup.lock"
 LOCK_TIMEOUT_SECONDS = 600
 
@@ -144,8 +146,9 @@ def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int,
         # 读回时出了 I/O 错误，内容可能是好的：留着，下次轮换时能读了自然会核对；这次不轮换
         raise BackupError(f"{final.name} 写完读回时出错，先留着待下次复核，这次没有清理旧快照")
     if state == "broken":
+        detail = "，".join(verify(final)) or "核对没通过"  # 先取原因再删，删了就读不到了
         final.unlink(missing_ok=True)
-        raise BackupError(f"写到 {dest} 的快照是坏的：{'，'.join(verify(final)) or '核对没通过'}")
+        raise BackupError(f"写到 {dest} 的快照是坏的：{detail}")
     _rotate(dest, keep, now, result)
     return final
 
@@ -162,7 +165,11 @@ class _Validity:
         if path not in self._seen:
             self._seen[path] = raw.check(path)
         state = self._seen[path]
-        return None if state == raw.UNREADABLE else state == raw.OK
+        return None if state in (raw.UNREADABLE, PENDING) else state == raw.OK
+
+    def hold(self, path: Path) -> None:
+        """待复核的副本：校验值还没对上，当作这次判断不了——不覆盖、不选来留档，同组整组留着。"""
+        self._seen[path] = PENDING
 
     def unreadable(self) -> list[Path]:
         return sorted(p for p, st in self._seen.items() if st == raw.UNREADABLE)
@@ -194,13 +201,59 @@ def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Valid
         try:
             got = _sha256(target)
         except OSError as exc:
-            # 读回出错，不能确认内容是坏的：留着，下次同步时能读了再核对（坏了会被本机的好副本替换）
-            valid.forget(target)
+            # 读回出错，不能确认内容是坏的：留着，并在旁边记下预期校验值；
+            # 下次同步先和它比，对上了才算数，对不上就删掉重新复制
+            try:
+                _pending_marker(target).write_text(expected, encoding="ascii")
+            except OSError:
+                target.unlink(missing_ok=True)  # 记不下预期值就没法复核；源文件还在本机，删了下次重新复制
+                raise BackupError(f"复制完读回时出错（{exc}），也记不下待复核的校验值，已删掉这份，下次重新复制") from None
+            valid.hold(target)
             raise BackupError(f"复制完读回时出错（{exc}），先留着待下次复核") from None
         if got != expected:
             target.unlink(missing_ok=True)
             raise BackupError("复制后校验值不一致")
     valid.forget(target)
+
+
+def _pending_marker(target: Path) -> Path:
+    return target.with_name(f".{target.name}{PENDING_SUFFIX}")
+
+
+def _resolve_pending(dest: Path, valid: "_Validity", result: "Result") -> None:
+    """上次读回失败留下的副本，先和记下的预期校验值比：
+    对上了就去掉标记、正常参与；对不上（内容不对）就删掉，本机还有的会重新复制；
+    这次还是读不了，就继续当待复核，不覆盖、不选来留档、同组整组留着。"""
+    for marker in sorted(dest.iterdir()):
+        name = marker.name
+        if not (name.startswith(".") and name.endswith(PENDING_SUFFIX)):
+            continue
+        target_name = name[1:-len(PENDING_SUFFIX)]
+        if raw.parse_name(target_name) is None:
+            continue
+        target = dest / target_name
+        if not target.exists():
+            marker.unlink(missing_ok=True)
+            continue
+        try:
+            expected = marker.read_text(encoding="ascii").strip()
+            got = _sha256(target)
+        except (OSError, UnicodeDecodeError) as exc:
+            valid.hold(target)
+            result.errors.append(f"raw/{target_name} 还在待复核，这次读不了（{exc}），它所在的那个月整组不清理")
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            valid.hold(target)
+            result.errors.append(f"raw/{target_name} 的待复核记录坏了，没有动它，请手动核对后删掉 {name}")
+            continue
+        if got == expected:
+            marker.unlink()
+            valid.forget(target)
+        else:
+            target.unlink()
+            marker.unlink()
+            valid.forget(target)
+            result.errors.append(f"raw/{target_name} 复核时校验值对不上，已删掉这份，本机还有的话会重新复制")
 
 
 def _partial_name(name: str) -> str:
@@ -227,14 +280,16 @@ def sync_raw(local: Path, dest: Path, today: date | datetime, result: Result) ->
     - 目的地那份不完整而本机的完整，才替换，而且先校验新副本再替换。
     - 清理时每组（月份 + Query）要留的那份必须是目的地里读得出的完整报表；一份都没有就整组不删。
     - 读文件时出系统错误（没权限、I/O 错误）的，不当坏文件处理：不覆盖、不删，它所在的那组整组留着，记一条错误。
+    - 复制完读回失败的副本旁边记着预期校验值，对上之前不覆盖、不选来留档、同组整组留着。
     - 只要这次有一份没复制成功，就不删任何东西。
     """
     now = today if isinstance(today, datetime) else datetime.combine(today, datetime.min.time())
     today = now.date()
     dest.mkdir(exist_ok=True)
     _clean_partials(dest, now)
-    mine, theirs = raw.xml_files(local), raw.xml_files(dest)
     valid = _Validity()
+    _resolve_pending(dest, valid, result)
+    mine, theirs = raw.xml_files(local), raw.xml_files(dest)
 
     def either(name: str) -> bool | None:
         states = (valid(theirs.get(name)), valid(mine.get(name)))

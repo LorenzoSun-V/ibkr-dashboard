@@ -1025,3 +1025,128 @@ def test_plan_month_across_the_30_day_line():
     names = ["20261010_091000_111.xml", "20261014_091000_111.xml", "20261031_091000_111.xml"]
     assert raw.plan(names, TODAY, lambda n: True) == {names[0], names[2]}
     assert raw.plan(names, TODAY, lambda n: None if n == names[2] else True) == set(names)
+
+
+# ---------- 第五轮审查补的情况 ----------
+
+WRONG_NAV = GOOD.replace("10301.5", "10309.5", 1)
+REAL_SHA = backup._sha256
+shutil_copyfile = backup.shutil.copyfile
+
+
+def _copy_wrong_then_fail_readback(monkeypatch, target: Path):
+    """第一次复制到 target 时写进的内容不对（NAV 被改了一位），而且读回时 EIO。"""
+    real_copy, real_sha = backup.shutil.copyfile, backup._sha256
+    state = {"copied": False, "failed": False}
+
+    def copyfile(src, dst):
+        if Path(dst) == target and not state["copied"]:
+            state["copied"] = True
+            Path(dst).write_text(WRONG_NAV, encoding="utf-8")
+            return dst
+        return real_copy(src, dst)
+
+    def sha(path):
+        if Path(path) == target and not state["failed"]:
+            state["failed"] = True
+            raise OSError(5, "Input/output error")
+        return real_sha(path)
+    monkeypatch.setattr(backup.shutil, "copyfile", copyfile)
+    monkeypatch.setattr(backup, "_sha256", sha)
+
+
+def test_pending_copy_with_wrong_content_is_not_kept_as_the_archive(data, tmp_path, monkeypatch):
+    assert WRONG_NAV != GOOD and raw.is_valid(_xml(tmp_path, "wrong.xml", WRONG_NAV))  # 内容错了但能解析、看着完整
+    _xml(data / "raw", "20261010_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261014_091000_111.xml")
+    target = dest / "raw" / "20261010_091000_111.xml"
+    _copy_wrong_then_fail_readback(monkeypatch, target)
+
+    first = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert any("待下次复核" in e for e in first.errors) and first.removed == []
+    assert (dest / "raw" / f".20261010_091000_111.xml{backup.PENDING_SUFFIX}").exists()
+
+    monkeypatch.setattr(backup.shutil, "copyfile", shutil_copyfile)
+    monkeypatch.setattr(backup, "_sha256", REAL_SHA)
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert any("校验值对不上" in e for e in second.errors)
+    assert second.copied == ["20261010_091000_111.xml"]  # 删掉错的，从本机重新复制
+    assert target.read_text(encoding="utf-8") == GOOD
+    assert not list((dest / "raw").glob(f"*{backup.PENDING_SUFFIX}"))
+
+
+def test_pending_copy_with_wrong_content_when_local_is_gone(data, tmp_path, monkeypatch):
+    local = _xml(data / "raw", "20261010_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    good_later = _xml(dest / "raw", "20261014_091000_111.xml")
+    target = dest / "raw" / "20261010_091000_111.xml"
+    _copy_wrong_then_fail_readback(monkeypatch, target)
+    backup.run([dest], keep=5, now=NOW)
+    monkeypatch.setattr(backup.shutil, "copyfile", shutil_copyfile)
+    monkeypatch.setattr(backup, "_sha256", REAL_SHA)
+    local.unlink()  # 本机已经清理掉了
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert not target.exists()  # 错的那份删了
+    assert good_later.read_text(encoding="utf-8") == GOOD  # 正确的 10/14 留着
+    assert second.removed == []
+
+
+def test_pending_copy_that_still_cannot_be_read_keeps_its_month(data, tmp_path, monkeypatch):
+    _xml(data / "raw", "20261010_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261014_091000_111.xml")
+    target = dest / "raw" / "20261010_091000_111.xml"
+    _copy_wrong_then_fail_readback(monkeypatch, target)
+    backup.run([dest], keep=5, now=NOW)
+
+    def sha(path):
+        if Path(path) == target:
+            raise OSError(5, "Input/output error")
+        return REAL_SHA(path)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert second.removed == [] and second.copied == []
+    assert len(list((dest / "raw").glob("*.xml"))) == 2
+    assert any("待复核" in e for e in second.errors)
+
+
+def test_pending_copy_that_checks_out_joins_normally(data, tmp_path, monkeypatch):
+    _xml(data / "raw", "20261010_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    _xml(dest / "raw", "20261014_091000_111.xml")
+    target = dest / "raw" / "20261010_091000_111.xml"
+    calls = []
+
+    def sha(path):
+        if Path(path) == target and not calls:
+            calls.append(path)
+            raise OSError(5, "Input/output error")
+        return REAL_SHA(path)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    backup.run([dest], keep=5, now=NOW)
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert second.errors == [] and second.copied == []
+    assert second.removed == ["20261014_091000_111.xml"]
+    assert target.read_text(encoding="utf-8") == GOOD
+
+
+def test_broken_new_snapshot_reports_why(data, tmp_path, monkeypatch):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    old = backup.run([dest], keep=5, now=datetime(2026, 11, 1, 12, 40))[str(dest)].snapshot
+    real_state = backup._snapshot_state
+
+    def truncate_then_check(path):
+        if path.name.endswith("20261102-124000.zip"):
+            path.write_bytes(path.read_bytes()[:200])  # 写完以后被截断
+        return real_state(path)
+    monkeypatch.setattr(backup, "_snapshot_state", truncate_then_check)
+    res = backup.run([dest], keep=5, now=datetime(2026, 11, 2, 12, 40))[str(dest)]
+    err = " ".join(res.errors)
+    assert "坏的" in err and "不是完整的快照" in err and "No such file" not in err
+    assert old.exists()
