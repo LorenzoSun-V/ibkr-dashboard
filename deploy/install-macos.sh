@@ -50,7 +50,7 @@ if [ "${1:-}" = "uninstall" ]; then
 fi
 
 PY="$ROOT/.venv/bin/python"
-[ -x "$PY" ] || { echo "找不到 $PY：先按 README「二、安装」建好虚拟环境"; exit 1; }
+[ -x "$PY" ] || { echo "找不到 ${PY}：先按 README「二、安装」建好虚拟环境"; exit 1; }
 mkdir -p "$LOGS" "$HOME/Library/LaunchAgents" "$ROOT/backups"  # backups/：默认的本机备份目的地
 
 # 硬盘没挂载时不启动，挂上后再启动；退出后 30 秒再拉起，避免反复失败刷日志
@@ -95,7 +95,7 @@ plutil -lint "$BACKUP_PLIST" >/dev/null
 load "$BACKUP_PLIST" "$BACKUP_LABEL"
 
 echo "已安装：$PLIST"
-echo "备份：每天 $BACKUP_HOUR_1:40 和 $BACKUP_HOUR_2:40（$BACKUP_PLIST）"
+echo "备份：每天 $BACKUP_HOUR_1:40 和 $BACKUP_HOUR_2:40（${BACKUP_PLIST}）"
 echo "日志：$LOGS/server.log、$LOGS/backup.log"
 case "$ROOT" in
   /Volumes/*|"$HOME/Documents"*|"$HOME/Desktop"*|"$HOME/Downloads"*)
