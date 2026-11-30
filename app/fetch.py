@@ -77,9 +77,11 @@ def run_fetch(log=print) -> tuple[bool, str]:
         from .backup import BackupError, exclusive  # 备份正在复制 raw 时不清理，下次拉取再清
         try:
             with exclusive(settings.db_path.parent, timeout=5):
-                removed = raw_files.prune(settings.raw_dir, apply=True)
+                removed = raw_files.prune(settings.raw_dir, apply=True, unreadable=(unreadable := []))
             if removed:
                 log(f"按规则清理了 data/raw 里 {len(removed)} 个旧 XML")
+            for name in unreadable:
+                log(f"⚠️  data/raw/{name} 读不了，它所在的那个月这次没有清理")
         except (BackupError, OSError) as e:
             log(f"⚠️  这次没有清理 data/raw: {e}")
     return ok, msg

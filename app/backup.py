@@ -18,13 +18,16 @@ manifest.json 里，打成一个 ibkr-dashboard-日期-时间.zip，每个目的
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from contextlib import contextmanager
@@ -90,17 +93,20 @@ def _copy_db(src: Path, dst: Path) -> None:
 
 
 def _snapshot_state(path: Path) -> str:
-    """"complete"：zip 能打开，清单列了数据库和校验值，zip 里也确实有数据库。
-    "broken"：zip 本身坏了（中断的 zip 没有目录区）或清单不对，这是文件内容的问题。
-    "unreadable"：读的时候出了系统错误（没权限、I/O 错误），文件本身可能是好的，不能当坏的删。
-    只读 zip 目录和清单，不重算校验值，所以每次轮换都检查一遍也不慢。"""
+    """"complete"：清单列了数据库和校验值，zip 里的数据库和校验值对得上。
+    "broken"：确认内容坏了（中断的 zip、清单不对、解压出错、校验值不符）。
+    "unreadable"：读文件时出了系统错误（没权限、I/O 错误），文件本身可能是好的，不能当坏的删。
+
+    先把整个文件读进内存再解析：读的那一步出的 OSError 一定是 I/O 问题；之后解析时出的任何错
+    都只可能是内容问题。直接让 zipfile 读文件的话，底层 I/O 错误会被它转成 BadZipFile，分不清。"""
     try:
-        with zipfile.ZipFile(path) as zf:
-            files = _manifest_files(zf)
-            return "complete" if DB_NAME in files and DB_NAME in zf.namelist() else "broken"
+        data = path.read_bytes()
     except OSError:
         return "unreadable"
-    except (zipfile.BadZipFile, ValueError, KeyError, UnicodeDecodeError):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            return "complete" if not _zip_problems(zf) else "broken"
+    except Exception:  # noqa: BLE001  数据已在内存里，这里的任何错都是内容坏了（BadZipFile、zlib.error……）
         return "broken"
 
 
@@ -142,17 +148,21 @@ def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int,
 
 
 class _Validity:
-    """一次同步里每个文件只解析一次。"""
+    """一次同步里每个文件只解析一次。返回 True（完整）、False（确认坏了或不存在）、None（这次读不了）。"""
 
     def __init__(self):
-        self._seen: dict[Path, bool] = {}
+        self._seen: dict[Path, str] = {}
 
-    def __call__(self, path: Path | None) -> bool:
+    def __call__(self, path: Path | None) -> bool | None:
         if path is None:
             return False
         if path not in self._seen:
-            self._seen[path] = raw.is_valid(path)
-        return self._seen[path]
+            self._seen[path] = raw.check(path)
+        state = self._seen[path]
+        return None if state == raw.UNREADABLE else state == raw.OK
+
+    def unreadable(self) -> list[Path]:
+        return sorted(p for p, st in self._seen.items() if st == raw.UNREADABLE)
 
     def forget(self, path: Path) -> None:
         self._seen.pop(path, None)
@@ -205,6 +215,7 @@ def sync_raw(local: Path, dest: Path, today: date | datetime, result: Result) ->
     - 目的地那份是完整的报表，就不再动它，本机同名文件变了（比如被截断）也不覆盖。
     - 目的地那份不完整而本机的完整，才替换，而且先校验新副本再替换。
     - 清理时每组（月份 + Query）要留的那份必须是目的地里读得出的完整报表；一份都没有就整组不删。
+    - 读文件时出系统错误（没权限、I/O 错误）的，不当坏文件处理：不覆盖、不删，它所在的那组整组留着，记一条错误。
     - 只要这次有一份没复制成功，就不删任何东西。
     """
     now = today if isinstance(today, datetime) else datetime.combine(today, datetime.min.time())
@@ -214,13 +225,19 @@ def sync_raw(local: Path, dest: Path, today: date | datetime, result: Result) ->
     mine, theirs = raw.xml_files(local), raw.xml_files(dest)
     valid = _Validity()
 
+    def either(name: str) -> bool | None:
+        states = (valid(theirs.get(name)), valid(mine.get(name)))
+        return True if True in states else None if None in states else False
+
     # 两边合起来看该留哪些：本机清掉的、目的地还有的早期副本照样算数，不会反复复制又删除
-    wanted = raw.plan(set(mine) | set(theirs), today, lambda n: valid(theirs.get(n)) or valid(mine.get(n)))
+    wanted = raw.plan(set(mine) | set(theirs), today, either)
     failed = False
     for name in sorted(wanted & set(mine)):
         there = theirs.get(name)
-        if there is not None and (valid(there) or not valid(mine[name])):
-            continue  # 目的地那份是好的，或者本机这份也不比它强
+        if there is not None and valid(there) is not False:
+            continue  # 目的地那份是好的，或者这次读不了：都不动它
+        if there is not None and not valid(mine[name]):
+            continue  # 本机这份也不比它强
         try:
             _copy_checked(mine[name], dest / name, require_valid=there is not None, valid=valid)
         except (BackupError, OSError) as exc:
@@ -233,6 +250,9 @@ def sync_raw(local: Path, dest: Path, today: date | datetime, result: Result) ->
 
     theirs = raw.xml_files(dest)
     keep = raw.plan(theirs, today, lambda n: valid(theirs[n]))
+    for path in valid.unreadable():
+        result.errors.append(f"raw/{path.name} 读不了（权限或 I/O 错误），没有动它，它所在的那个月这次整组不清理"
+                             if path.parent == dest else f"本机 {path} 读不了（权限或 I/O 错误），这次没有复制")
     for name in sorted(set(theirs) - keep):
         try:
             theirs[name].unlink()
@@ -294,18 +314,19 @@ def _run(dests: list[Path], *, keep: int, now: datetime, db_path: Path, raw_dir:
             res = results[str(dest)] = Result()
             try:
                 _prepare(dest)
-            except (BackupError, OSError) as exc:
+            except Exception as exc:  # noqa: BLE001
                 res.errors.append(str(exc) if isinstance(exc, BackupError) else f"{dest} 打不开：{exc}")
                 continue
             res.reached = True
+            # 一个目的地里出任何错（包括意料之外的，比如坏包解压时的 zlib.error）都只记在这个目的地
             try:
                 res.snapshot = _publish(staged, manifest, dest, stamp, keep, now, res)
-            except (BackupError, OSError) as exc:
-                res.errors.append(f"数据库快照：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                res.errors.append(f"数据库快照：{type(exc).__name__}: {exc}")
             try:
                 sync_raw(raw_dir, dest / "raw", now, res)
-            except (BackupError, OSError) as exc:
-                res.errors.append(f"raw：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                res.errors.append(f"raw：{type(exc).__name__}: {exc}")
     return results
 
 
@@ -321,27 +342,35 @@ def _manifest_files(zf: zipfile.ZipFile) -> dict[str, str]:
     return files
 
 
+def _zip_problems(zf: zipfile.ZipFile) -> list[str]:
+    names = set(zf.namelist())
+    if "manifest.json" not in names:
+        return ["没有 manifest.json：快照没写完"]
+    problems = []
+    for rel, digest in _manifest_files(zf).items():
+        if rel not in names:
+            problems.append(f"{rel} 缺失")
+            continue
+        h = hashlib.sha256()
+        with zf.open(rel) as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != digest:
+            problems.append(f"{rel} 校验值不符")
+    return problems
+
+
 def verify(path: Path) -> list[str]:
     """按 manifest.json 核对快照 zip；返回空列表表示没问题。"""
     try:
-        with zipfile.ZipFile(path) as zf:
-            names = set(zf.namelist())
-            if "manifest.json" not in names:
-                return ["没有 manifest.json：快照没写完"]
-            problems = []
-            for rel, digest in _manifest_files(zf).items():
-                if rel not in names:
-                    problems.append(f"{rel} 缺失")
-                    continue
-                h = hashlib.sha256()
-                with zf.open(rel) as fh:
-                    for chunk in iter(lambda: fh.read(1 << 20), b""):
-                        h.update(chunk)
-                if h.hexdigest() != digest:
-                    problems.append(f"{rel} 校验值不符")
-            return problems
-    except (zipfile.BadZipFile, OSError, ValueError, KeyError, AttributeError) as exc:
-        return [f"不是完整的快照：{exc}"]
+        data = path.read_bytes()
+    except OSError as exc:
+        return [f"读不了：{exc}"]
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            return _zip_problems(zf)
+    except Exception as exc:  # noqa: BLE001  内容坏了：BadZipFile、zlib.error、清单格式不对……
+        return [f"不是完整的快照：{type(exc).__name__}: {exc}"]
 
 
 def _check_db(path: Path) -> None:
@@ -404,21 +433,49 @@ def _restore(snapshot: Path, db_path: Path, now: datetime) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=db_path.parent) as tmp:
         fresh = unpack(snapshot, Path(tmp))  # 已核对校验值、完整性和非空
-        moved: list[tuple[Path, Path]] = []
-        placed = False
-        try:
-            for suffix in ("", *SIDECARS):
-                old = Path(f"{db_path}{suffix}")
-                if old.exists():
-                    target = Path(f"{aside}{suffix}")
-                    os.replace(old, target)
-                    moved.append((old, target))
-            os.replace(fresh, db_path)
-            placed = True
-            _check_db(db_path)
-        except (BackupError, OSError, sqlite3.Error) as exc:
-            _undo_restore(db_path, moved, placed, aside, exc)
+        with _hold_sigint():
+            _swap(db_path, fresh, aside)
     return aside
+
+
+@contextmanager
+def _hold_sigint():
+    """换库那几步改名期间先不理 Ctrl+C，做完（或回滚完）再说，免得停在旧库挪走、新库没放上的中间状态。"""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pressed = []
+    previous = signal.signal(signal.SIGINT, lambda *_: pressed.append(True))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pressed:
+            print("收到 Ctrl+C：换库的几步已经做完或已回滚，没有停在中间", file=sys.stderr)
+
+
+def _swap(db_path: Path, fresh: Path, aside: Path) -> None:
+    """旧库和日志文件挪到留底的名字，换上新库。任何一步出错或被中断都回滚。"""
+    moved: list[tuple[Path, Path]] = []
+    placed = False
+    try:
+        for suffix in ("", *SIDECARS):
+            old = Path(f"{db_path}{suffix}")
+            if old.exists():
+                target = Path(f"{aside}{suffix}")
+                os.replace(old, target)
+                moved.append((old, target))
+        os.replace(fresh, db_path)
+        placed = True
+        _check_db(db_path)
+    except BaseException as exc:  # 包括 KeyboardInterrupt、SystemExit：任何中断都要回滚
+        _undo_restore(db_path, moved, placed, aside, exc)
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, KeyboardInterrupt):
+        return "被中断"
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
 def _undo_restore(db_path: Path, moved: list[tuple[Path, Path]], placed: bool, aside: Path, cause: Exception):
@@ -437,8 +494,9 @@ def _undo_restore(db_path: Path, moved: list[tuple[Path, Path]], placed: bool, a
         except OSError as exc:
             stuck.append((original, target, exc))
     if not stuck:
-        raise RestoreError(f"换库没成功（{cause}），原来的库和日志文件都已放回 {db_path}，什么都没变", aside) from cause
-    lines = [f"换库没成功（{cause}），而且有文件没能放回原位。现在 {db_path} 可能不存在，"
+        raise RestoreError(f"换库没成功（{_describe(cause)}），原来的库和日志文件都已放回 {db_path}，什么都没变",
+                           aside) from cause
+    lines = [f"换库没成功（{_describe(cause)}），而且有文件没能放回原位。现在 {db_path} 可能不存在，"
              f"不要启动服务（它会在那里新建一个空库）。原来的文件留底在："]
     for original, target, exc in stuck:
         lines.append(f"  {target}  →  应该放回 {original}（{exc}）")

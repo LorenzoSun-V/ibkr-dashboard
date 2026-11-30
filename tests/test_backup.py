@@ -527,13 +527,13 @@ def test_unreadable_snapshot_is_not_deleted_or_counted(data, tmp_path, monkeypat
     dest.mkdir()
     old = _snap(data, dest, datetime(2026, 11, 1, 12, 40)).snapshot
     os.utime(old, (0, 0))  # 很旧，超过一小时
-    real_zip = zipfile.ZipFile
+    real_read = Path.read_bytes
 
-    def zf(file, *a, **k):
-        if Path(file) == old:
-            raise PermissionError(13, "Permission denied", str(file))
-        return real_zip(file, *a, **k)
-    monkeypatch.setattr(backup.zipfile, "ZipFile", zf)
+    def read_bytes(self):
+        if self == old:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read(self)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     res = backup.run([dest], keep=1, now=datetime(2026, 11, 2, 12, 40))[str(dest)]
     assert old.exists()
     assert any("读不了" in e for e in res.errors)
@@ -727,3 +727,178 @@ def test_only_our_own_stale_partials_are_cleaned(data, tmp_path):
     backup.run([dest], keep=5, now=NOW)
     assert not mine_old.exists()
     assert mine_new.exists() and note.exists() and other.exists()
+
+
+# ---------- 第三轮审查补的情况 ----------
+
+REAL_READ = Path.read_bytes
+
+def _fail_reading(monkeypatch, victim: Path, err: OSError):
+    real_read = Path.read_bytes
+
+    def read_bytes(self):
+        if self == victim:
+            raise err
+        return real_read(self)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+@pytest.mark.parametrize("err", [OSError(5, "Input/output error"), PermissionError(13, "Permission denied")])
+def test_io_error_while_reading_a_snapshot_keeps_it(data, tmp_path, monkeypatch, err):
+    """读 zip 时的 EIO 以前会被 zipfile 转成 BadZipFile，当成坏包删掉。"""
+    import os
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    old = _snap(data, dest, datetime(2026, 11, 1, 12, 40)).snapshot
+    os.utime(old, (0, 0))
+    _fail_reading(monkeypatch, old, err)
+    res = backup.run([dest], keep=60, now=datetime(2026, 11, 2, 12, 40))[str(dest)]
+    assert old.exists()
+    assert any(old.name in e and "读不了" in e for e in res.errors)
+    monkeypatch.setattr(Path, "read_bytes", REAL_READ)
+    assert backup.verify(old) == []  # 那份确实是好的
+
+
+def _corrupt_compressed_db(zip_path: Path) -> None:
+    """改坏 zip 里 ibkr.db 的压缩数据，解压时 zlib 报错。"""
+    data = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("ibkr.db")
+    start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    for i in range(start + 2, start + 40):
+        data[i] ^= 0xFF
+    zip_path.write_bytes(bytes(data))
+
+
+def test_corrupt_compressed_snapshot_does_not_stop_later_destinations(data, tmp_path):
+    import os
+    local = tmp_path / "local"
+    nas = tmp_path / "nas"
+    local.mkdir()
+    nas.mkdir()
+    old = _snap(data, local, datetime(2026, 11, 1, 12, 40)).snapshot
+    _corrupt_compressed_db(old)
+    os.utime(old, (0, 0))
+    assert backup._snapshot_state(old) == "broken"
+    results = backup.run([local, nas], keep=60, now=datetime(2026, 11, 2, 12, 40))
+    assert results[str(local)].snapshot.exists()
+    assert not old.exists()  # 确认内容坏了、又过期，才清掉
+    assert results[str(nas)].snapshot.exists() and results[str(nas)].errors == []
+
+
+def test_unexpected_error_in_one_destination_stays_there(data, tmp_path, monkeypatch):
+    local = tmp_path / "local"
+    nas = tmp_path / "nas"
+    local.mkdir()
+    nas.mkdir()
+    real_publish = backup._publish
+
+    def publish(staged, manifest, dest, *a):
+        if dest == local:
+            raise RuntimeError("没想到的错")
+        return real_publish(staged, manifest, dest, *a)
+    monkeypatch.setattr(backup, "_publish", publish)
+    results = backup.run([local, nas], keep=5, now=NOW)
+    assert "RuntimeError" in results[str(local)].errors[0]
+    assert results[str(nas)].snapshot.exists()
+
+
+def test_unreadable_raw_report_keeps_its_whole_month(data, tmp_path, monkeypatch):
+    """目的地同月两份完整报表、本机没有副本，较早那份暂时读不了：两份都留，记一条错误。"""
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    early = _xml(dest / "raw", "20261001_091000_111.xml")
+    later = _xml(dest / "raw", "20261002_091000_111.xml")
+    _fail_reading(monkeypatch, early, PermissionError(13, "Permission denied"))
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.removed == []
+    assert early.exists() and later.exists()
+    assert any("20261001_091000_111.xml" in e and "读不了" in e for e in res.errors)
+    monkeypatch.setattr(Path, "read_bytes", REAL_READ)
+    again = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert again.removed == ["20261002_091000_111.xml"]  # 能读了，再按规则清理
+
+
+def test_unreadable_backup_copy_is_not_overwritten(data, tmp_path, monkeypatch):
+    _xml(data / "raw", "20261120_091000_111.xml", GOOD[:300])
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    there = _xml(dest / "raw", "20261120_091000_111.xml")
+    _fail_reading(monkeypatch, there, OSError(5, "Input/output error"))
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.copied == []
+    monkeypatch.setattr(Path, "read_bytes", REAL_READ)
+    assert there.read_text(encoding="utf-8") == GOOD
+
+
+def test_local_prune_keeps_a_month_with_an_unreadable_file(tmp_path, monkeypatch, data, capsys):
+    early = _xml(data / "raw", "20261001_091000_111.xml")
+    _xml(data / "raw", "20261002_091000_111.xml")
+    _fail_reading(monkeypatch, early, PermissionError(13, "Permission denied"))
+    unreadable = []
+    assert raw.prune(data / "raw", TODAY, apply=True, unreadable=unreadable) == []
+    assert unreadable == ["20261001_091000_111.xml"]
+    assert raw.main(["prune", "--apply"]) == 1
+    assert "读不了" in capsys.readouterr().err
+    assert len(list((data / "raw").iterdir())) == 2
+
+
+def test_interrupt_during_swap_rolls_back(data, tmp_path, monkeypatch, capsys):
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO t VALUES ('newer')")
+    conn.commit()
+    conn.close()
+    real_replace = backup.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == db and ".restore-" in str(src):
+            raise KeyboardInterrupt  # 旧库已挪走、新库还没放上时被中断
+        return real_replace(src, dst)
+    monkeypatch.setattr(backup.os, "replace", replace)
+    assert backup.main(["restore", str(snap)]) == 1
+    assert "被中断" in capsys.readouterr().err
+    assert _rows(db) == ["committed", "newer"]
+    assert not list(data.glob("ibkr.db.before-restore-*"))
+
+
+def test_interrupt_that_cannot_be_undone_prints_where_the_old_database_is(data, tmp_path, monkeypatch, capsys):
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    real_replace = backup.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == db:
+            if ".restore-" in str(src):
+                raise KeyboardInterrupt
+            raise OSError(5, "Input/output error")  # 挪回去也失败
+        return real_replace(src, dst)
+    monkeypatch.setattr(backup.os, "replace", replace)
+    assert backup.main(["restore", str(snap)]) == 1
+    err = capsys.readouterr().err
+    (aside,) = data.glob("ibkr.db.before-restore-*")
+    assert str(aside) in err and "不要启动服务" in err and "被中断" in err
+
+
+def test_ctrl_c_during_swap_waits_until_the_swap_is_done(data, tmp_path, monkeypatch, capsys):
+    import os, signal
+    db = data / "ibkr.db"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    real_replace = backup.os.replace
+
+    def replace(src, dst):
+        if Path(dst) == db and ".restore-" in str(src):
+            os.kill(os.getpid(), signal.SIGINT)  # 真按了 Ctrl+C
+        return real_replace(src, dst)
+    monkeypatch.setattr(backup.os, "replace", replace)
+    aside = backup.restore(snap, db, now=datetime(2026, 12, 1, 9, 0))
+    assert aside.exists() and _rows(db) == ["committed"]
+    assert "收到 Ctrl+C" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGINT) is not None  # 恢复了原来的处理
