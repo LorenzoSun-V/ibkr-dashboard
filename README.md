@@ -171,7 +171,7 @@ launchctl list | grep ibkr-dashboard     # 第一列是进程号就是在运行�
 deploy/install-macos.sh uninstall
 ```
 
-日志在 `~/Library/Logs/ibkr-dashboard/server.log`（内置硬盘上）。
+日志在 `~/Library/Logs/ibkr-dashboard/server.log`（内置硬盘上）。同时装好的还有每天两次的备份任务，见「九、备份与恢复」。
 
 **更新代码后重启服务**：`git pull` 之后，后台还在跑旧代码，要重启一次新代码才生效：
 
@@ -249,6 +249,74 @@ launchctl kickstart -k gui/$(id -u)/com.ibkr-dashboard.server
 - `GET /api/ledger/accounts`：这把密钥能读的账户，各自最新的报表日。
 - `GET /api/ledger/statement?account=U1234567&since=2026-01-01`：`since`（含）之后每天的 NAV、所有资金流水（现金出入金、账户间划转、持仓转移，带 transactionID、原币金额、币种、`fxRateToBase`、折算成本位币的金额、美东时间的 `dateTime`、`reportDate`），以及覆盖区间、最新一份报表和最新一份完整报表的信息。每一行都带提供它的报表编号。
 
+## 九、备份与恢复
+
+`data/` 里有两样东西要备份：
+
+- `data/ibkr.db`：网页上看到的所有数据，还有给算盘签发的密钥（只存哈希）。最重要，只有几 MB。
+- `data/raw/`：每次拉取时 IBKR 返回的原始 XML。程序运行不读它，但 IBKR 只给最近 365 天，更早的历史除了数据库就只剩这里。数据库被 bug 改错时，可以用旧 XML 重放（`python -m app.fetch --file ...`）找回来。
+
+`deploy/install-macos.sh` 会多装一个任务 `com.ibkr-dashboard.backup`，每天 12:40 和 23:40 跑一次 `python -m app.backup`（Mac 关机时错过的不补跑），日志在 `~/Library/Logs/ibkr-dashboard/backup.log`。
+
+**不要把 `data/` 直接放进同步文件夹**，同步工具可能在写入一半时复制数据库。备份是这样做的：
+
+- 数据库用 SQLite 自带的在线备份复制到本机临时文件夹，检查完整性，再写成目的地里的一个 `ibkr-dashboard-日期-时间.zip`（里面是 `ibkr.db` 和记录校验值的 `manifest.json`），写完再核对一遍（读回时出 I/O 错误的新快照先留着，下次能读了再核对，这次不轮换）。每个目的地保留最近 `BACKUP_KEEP` 份（默认 60 份）。这是按份数算的：每天两次，60 份约一个月，30 份约半个月；手动跑的备份也占一份。只有完整的快照（清单和数据库都在）才计入份数；中途断掉留下的半个 zip 不占名额，超过一小时会被清掉；一时读不了的（权限、I/O 错误）不删也不计数，日志里记一条错误。程序先把整个文件读进内存再检查，所以只有确认内容坏了（zip 结构、解压、清单或校验值有问题）才会当坏包清掉，读文件时的 I/O 错误不会被误当成坏包。
+- 原始 XML 不进 zip，而是增量复制到目的地的 `raw/` 文件夹：每次只复制那边还没有的，复制完核对校验值；新文件复制前先在旁边写好预期校验值（`.文件名.ibkr-backup-pending`），写成功了才复制，核对通过再去掉；所以读回出错、NAS 断线或被中断时留下的副本都带着这个标记，下次对上了才参与留档和清理，对不上就删掉重新复制。目的地已有的完整副本**不会被本机的同名文件覆盖**；目的地那份坏了、本机那份完整时才替换，而且先写到临时文件、校验通过才换上。
+- 目的地的 `raw/` 按下面的保留规则单独清理，只看那边文件本身，**不跟着本机删**，所以本机 `data/raw` 被误删或改坏时备份那份还在。每个月要留的那份必须是目的地里读得出的完整报表，一份都没有就整月不删；某个文件这次读不了（权限、I/O 错误）时，它所在的那个月整月不删，日志记一条错误，等下次能读了再判断；这次有文件没复制成功，就什么都不删。
+- 一个目的地出任何错（NAS 没挂载、读写出错、意料之外的异常）都不影响别的，日志里记一条 `error:`。
+- 同一时间只跑一个备份：定时和手动的重叠时，后来的那个等前一个做完（最多等 10 分钟，超时就这次不做）。恢复和 `app.raw prune` 也用同一把锁（`data/.backup.lock`）。
+
+### 设置目的地
+
+在 `.env` 里写。项目目录里的本机目的地（`backups`）第一次备份时会自动建；NAS 上的文件夹要先自己建好，没挂载时程序不会在本机凭空建出 `/Volumes/...`。NAS 的挂载方式和算盘一样，在 Finder 里 ⌘K 连 SMB 共享，加进登录项开机自动挂载：
+
+```ini
+BACKUP_DIRS=backups,/Volumes/service/ibkr-dashboard
+BACKUP_KEEP=60
+```
+
+`backups` 是项目目录下的本机备份，和数据在同一块盘上，盘坏了就只剩 NAS 那份。改完重新运行一次 `deploy/install-macos.sh`，然后手动备份一次看看：
+
+```bash
+launchctl kickstart "gui/$(id -u)/com.ibkr-dashboard.backup"
+cat ~/Library/Logs/ibkr-dashboard/backup.log
+```
+
+每个目的地都应该有一行「快照已写入」和一行「raw：新复制 N 个」。
+
+### data/raw 的保留规则
+
+每份 XML 都含完整的 365 天，相邻两天的几乎一样，所以不用全留：
+
+- 最近 30 天的全部保留，方便按天重放。
+- 更早的，每个 Query 每个月只留最早的一份**完整的报表**：有账户 ID、网页能读出 NAV，而且通过记账接口的完整性检查（section 齐全、NAV 和资金流水的必需字段都在、Change in NAV 对得上），也就是重放后算盘能拿到这份报表的净值和资金流水。最早那份不完整就往后找，整个月都没有完整的就整月都留（比如 Query 还没勾全 section 时拉的那些月份）；有文件读不了（权限、I/O 错误）的月份这次也整月都留。
+- 不是程序存的文件（文件名不是 `日期_时间_QueryID.xml`）一律不动。
+
+本机默认不清理。先看看会删哪些，确认没问题再真删：
+
+```bash
+.venv/bin/python -m app.raw prune           # 只列出
+.venv/bin/python -m app.raw prune --apply   # 真删
+```
+
+想以后每次拉取成功后自动清理，在 `.env` 里加 `RAW_PRUNE_AFTER_FETCH=1`，再重启服务。备份目的地的 `raw/` 不受这个开关影响，总是按规则清理。
+
+### 从备份恢复数据库
+
+1. 停掉所有会写数据库的进程：服务和备份任务都卸掉（`deploy/install-macos.sh uninstall`），也不要同时手动跑 `app.fetch`。
+2. 恢复：
+
+   ```bash
+   .venv/bin/python -m app.backup restore /Volumes/service/ibkr-dashboard/ibkr-dashboard-日期-时间.zip
+   ```
+
+   它只读一次快照，用内存里同一份内容核对校验值、解出数据库并检查数据库本身，坏的不会用；然后把现在的 `data/ibkr.db` **连同旁边的 `ibkr.db-journal`、`ibkr.db-wal`、`ibkr.db-shm`** 一起改名为 `ibkr.db.before-restore-日期-时间*` 留底，再换上快照里的库。没有任何表的快照（比如旧版从带 `#` 的路径备份出的空库）不会被用来恢复。换库那几步改名时先不理 Ctrl+C，做完再退出；换库中途出错或被中断时，已经挪走的文件会挪回原位；万一挪不回去，错误信息会列出每个留底文件该放回哪里，这时先别启动服务（它会在原路径新建一个空库）。不要只手动换主库：旧库崩溃时留下的 `-journal` 会在第一次打开时被 SQLite 当成要回滚的日志写进新库，读出来的是备份之后的数据，完整性检查还照样通过。
+3. 重新运行 `deploy/install-macos.sh`。
+
+只想看看某份快照里有什么、不动现在的库，用 `.venv/bin/python -m app.backup unpack 快照.zip --into 一个新的空文件夹`。
+
+密钥哈希在数据库里，所以恢复后算盘那边的密钥照常能用。快照之后才拉到的数据，重新拉取一次就能补上；超过 365 天的，从备份的 `raw/` 里把对应的 XML 拷回 `data/raw/`，再用 `python -m app.fetch --file` 导入。`.env`（Token、Query ID）不在备份里，丢了去 IBKR 后台重新生成。
+
 ---
 
 ## 计算口径
@@ -316,6 +384,8 @@ app/
   ledger.py       给记账软件用的原始数据：按版本保存、核对、叠加
   keys.py         命令行：管理记账接口的只读密钥
   fetch.py        命令行：拉取或导入数据
+  backup.py       命令行：备份数据库和原始 XML、从快照恢复
+  raw.py          命令行：按规则清理 data/raw
   server.py       FastAPI 接口 + 托管前端、每日定时拉取
   demo.py         演示模式（模拟数据）
 web/              前端页面（原生 HTML/JS/CSS，无需构建）
@@ -323,6 +393,7 @@ deploy/           macOS 开机自启（install-macos.sh 生成 launchd 配置）
 tests/            单元测试
 docs/screenshots/ README 截图（由演示数据生成）
 data/             数据库与原始 XML（自动创建，已 gitignore）
+backups/          本机备份（默认的 BACKUP_DIRS，已 gitignore）
 ```
 
 ---

@@ -32,6 +32,13 @@ class Settings:
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8000"))
     demo_mode: bool = os.getenv("DEMO_MODE") == "1"
+    # 备份目的地，逗号分隔；相对路径相对项目目录。每个目的地放数据库快照 zip 和 raw/ 文件夹
+    backup_dirs: list[Path] = field(default_factory=lambda: [
+        ROOT / d.strip() for d in os.getenv("BACKUP_DIRS", "backups").split(",") if d.strip()
+    ])
+    backup_keep: int = int(os.getenv("BACKUP_KEEP", "60") or "60")
+    # 1：每次拉取成功后按规则清理 data/raw（最近 30 天全留，更早的每个 Query 每月留最早一份完整的报表）
+    raw_prune_after_fetch: bool = os.getenv("RAW_PRUNE_AFTER_FETCH") == "1"
 
 
 settings = Settings()
