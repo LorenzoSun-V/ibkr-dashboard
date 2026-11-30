@@ -22,8 +22,27 @@ BACKUP_HOUR_2="${BACKUP_HOUR_2:-23}"
 LOGS="$HOME/Library/Logs/ibkr-dashboard"
 DOMAIN="gui/$(id -u)"
 
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-launchctl bootout "$DOMAIN/$BACKUP_LABEL" 2>/dev/null || true
+# bootout 是异步的：服务还没完全卸掉就 bootstrap，会报「Bootstrap failed: 5: Input/output error」。
+# 所以卸掉后等它从 launchd 里消失，登记时失败了也稍等再试几次。
+unload() {
+  launchctl bootout "$DOMAIN/$1" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    launchctl print "$DOMAIN/$1" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  echo "警告：$1 过了 10 秒还没从 launchd 里卸掉，继续尝试登记"
+}
+load() {
+  for i in 1 2 3 4 5; do
+    launchctl bootstrap "$DOMAIN" "$1" && return 0
+    [ "$i" -lt 5 ] && { echo "登记 $1 失败，2 秒后重试（$i/5）"; sleep 2; }
+  done
+  echo "登记 $1 一直失败。看看：launchctl print $DOMAIN/$2；或者稍等一会儿再运行一次 deploy/install-macos.sh"
+  return 1
+}
+
+unload "$LABEL"
+unload "$BACKUP_LABEL"
 if [ "${1:-}" = "uninstall" ]; then
   rm -f "$PLIST" "$BACKUP_PLIST"
   echo "已停止并取消自启和备份"
@@ -52,7 +71,7 @@ cat > "$PLIST" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$PLIST" >/dev/null
-launchctl bootstrap "$DOMAIN" "$PLIST"
+load "$PLIST" "$LABEL"
 
 # 每天两次备份 data/ibkr.db 和 data/raw，目的地见 .env 的 BACKUP_DIRS（app/backup.py）
 cat > "$BACKUP_PLIST" <<PLIST
@@ -73,7 +92,7 @@ cat > "$BACKUP_PLIST" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$BACKUP_PLIST" >/dev/null
-launchctl bootstrap "$DOMAIN" "$BACKUP_PLIST"
+load "$BACKUP_PLIST" "$BACKUP_LABEL"
 
 echo "已安装：$PLIST"
 echo "备份：每天 $BACKUP_HOUR_1:40 和 $BACKUP_HOUR_2:40（$BACKUP_PLIST）"
