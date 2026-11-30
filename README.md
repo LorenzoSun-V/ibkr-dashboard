@@ -173,6 +173,25 @@ deploy/install-macos.sh uninstall
 
 日志在 `~/Library/Logs/ibkr-dashboard/server.log`（内置硬盘上）。
 
+**更新代码后重启服务**：`git pull` 之后，后台还在跑旧代码，要重启一次新代码才生效：
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.ibkr-dashboard.server
+```
+
+**服务没在跑了怎么办**：先用 `launchctl list | grep ibkr-dashboard` 查一下。
+
+- 没有任何输出：说明服务没有被加载（比如重装系统、手动卸载过，或者 plist 还在但没加载上）。重新加载一次就会立即启动，以后开机也会自动启动：
+
+  ```bash
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ibkr-dashboard.server.plist
+  ```
+
+  如果提示找不到这个文件，或者项目目录换过位置，就在项目目录下重新运行 `deploy/install-macos.sh`。
+- 有输出，但第一列是 `-`：服务已加载但没起来，看第二列的退出码和上面的日志。退出码 `78` 见下面外接硬盘的说明。修好后用上面的 `kickstart` 命令再启动。
+
+确认服务正常：浏览器打开 `http://localhost:8000`（端口以 `.env` 里的 `PORT` 为准），或者运行 `curl -s localhost:8000/api/meta`，能返回 JSON 就是好的。
+
 > **项目放在外接硬盘（`/Volumes/...`）或「文稿」「桌面」「下载」里**：macOS 不让后台服务读这些位置，服务起不来，`launchctl list` 里显示退出码 `78`。给虚拟环境实际用的 Python 开「完全磁盘访问权限」：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 点「＋」→ 按 ⌘⇧G 粘贴脚本打印出的路径（也可以用 `.venv/bin/python -c 'import os,sys;print(os.path.realpath(sys.executable))'` 查）→ 打开开关，再运行一次 `deploy/install-macos.sh`。日志特意放在内置硬盘上，因为 launchd 打不开外接硬盘上的日志文件，旧版模板把日志放在 `data/` 里就会这样失败。开机时硬盘还没挂载好也没关系，挂上后服务会自己启动。
 
 **手机访问**：网页和 `/api/` 下的旧接口没有登录验证，谁能连上端口谁就能看到全部账户。
