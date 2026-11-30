@@ -11,7 +11,9 @@
 同一组（月份 + Query）里一份完整的都没有时，整组都留着。
 """
 import argparse
+import os
 import re
+import stat
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -100,11 +102,39 @@ def plan(names: Iterable[str], today: date, valid: Callable[[str], bool | None])
     return keep
 
 
+def present(path: Path) -> bool:
+    """文件在不在。只有 FileNotFoundError 才算不在；别的 I/O 错误照样抛出，交给调用方当「这次判断不了」。
+    不用 Path.exists() / is_file()：Python 3.14 起它们把 EIO 之类的错误也当成 False。"""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def xml_files(folder: Path) -> dict[str, Path]:
-    """文件夹里程序存的 XML，按文件名。"""
-    if not folder.is_dir():
+    """文件夹里程序存的 XML，按文件名。
+
+    列得出名字、但 stat 时出 I/O 错误的照样算在里面：之后读它会得到「读不了」，
+    于是不覆盖、不删，同月整组保留。只有确实不存在或不是普通文件的才不算。"""
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
         return {}
-    return {p.name: p for p in folder.iterdir() if p.is_file() and parse_name(p.name)}
+    out = {}
+    for p in entries:
+        if not parse_name(p.name):
+            continue
+        try:
+            mode = p.stat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            out[p.name] = p
+            continue
+        if stat.S_ISREG(mode):
+            out[p.name] = p
+    return out
 
 
 def prune(folder: Path, today: date | None = None, *, apply: bool = False,

@@ -179,15 +179,24 @@ class _Validity:
 
 
 def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Validity) -> None:
-    """复制到 target。目的地已有文件时，先写到旁边的临时文件、校验通过才替换，原来那份不会先被毁掉。"""
-    if target.exists():
+    """复制到 target。目的地已有文件时，先写到旁边的临时文件、校验通过才替换，原来那份不会先被毁掉。
+
+    替换前当场重新确认目的地那份确实坏了（读得出、内容不完整）；它是好的或者读不了，都不替换。
+    判断在不在只认 FileNotFoundError，别的 I/O 错误直接放弃这次复制。"""
+    if raw.present(target):
+        state = raw.check(target)
+        if state != raw.BAD:
+            if state == raw.UNREADABLE:
+                valid.hold(target)
+            raise BackupError("目的地已有这个文件，而且没能确认它是坏的，不替换"
+                              + ("（这次读不了）" if state == raw.UNREADABLE else ""))
         tmp = target.with_name(_partial_name(target.name))
         try:
             shutil.copyfile(src, tmp)
             if _sha256(tmp) != _sha256(src):
                 raise BackupError("复制后校验值不一致")
-            if require_valid and not raw.is_valid(tmp):
-                raise BackupError("复制出来的文件不是完整的报表")
+            if not raw.is_valid(tmp):
+                raise BackupError("复制出来的文件不是完整的报表，不拿它替换")
             os.replace(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
@@ -238,7 +247,13 @@ def _resolve_pending(dest: Path, valid: "_Validity", result: "Result") -> None:
         if raw.parse_name(target_name) is None:
             continue
         target = dest / target_name
-        if not target.exists():
+        try:
+            gone = not raw.present(target)
+        except OSError as exc:
+            valid.hold(target)
+            result.errors.append(f"raw/{target_name} 还在待复核，这次查不了它在不在（{exc}），标记留着，同月整组不清理")
+            continue
+        if gone:
             marker.unlink(missing_ok=True)
             continue
         try:
@@ -465,7 +480,7 @@ def unpack(snapshot: Path, into: Path) -> Path:
 
     快照只读一次：核对和解包用的是内存里同一份内容，核对完以后文件被换掉也不影响；
     写出来的数据库再和清单里的校验值比一遍。"""
-    if into.exists() and any(into.iterdir()):
+    if raw.present(into) and any(into.iterdir()):
         raise BackupError(f"{into} 不是空文件夹")
     try:
         data = snapshot.read_bytes()
@@ -515,7 +530,7 @@ def restore(snapshot: Path, db_path: Path, now: datetime | None = None,
 def _restore(snapshot: Path, db_path: Path, now: datetime) -> Path:
     stamp = now.strftime("%Y%m%d-%H%M%S")
     aside = db_path.with_name(f"{db_path.name}.before-restore-{stamp}")
-    if any(Path(f"{aside}{suffix}").exists() for suffix in ("", *SIDECARS)):
+    if any(raw.present(Path(f"{aside}{suffix}")) for suffix in ("", *SIDECARS)):
         raise BackupError(f"{aside} 已经存在")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=db_path.parent) as tmp:
@@ -548,7 +563,7 @@ def _swap(db_path: Path, fresh: Path, aside: Path) -> None:
     try:
         for suffix in ("", *SIDECARS):
             old = Path(f"{db_path}{suffix}")
-            if old.exists():
+            if raw.present(old):
                 target = Path(f"{aside}{suffix}")
                 os.replace(old, target)
                 moved.append((old, target))
@@ -575,7 +590,7 @@ def _undo_restore(db_path: Path, moved: list[tuple[Path, Path]], placed: bool, a
             pass
     for original, target in reversed(moved):
         try:
-            if original.exists():
+            if raw.present(original):
                 raise OSError(f"{original} 已经有文件")
             os.replace(target, original)
         except OSError as exc:

@@ -1284,3 +1284,93 @@ def test_wrong_copy_with_local_gone_does_not_replace_the_good_archive(data, tmp_
     backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))
     assert not target.exists()
     assert (dest / "raw" / "20261014_091000_111.xml").read_text(encoding="utf-8") == GOOD
+
+
+# ---------- 第七轮审查补的情况（Python 3.14 的 is_file/exists 把 EIO 当成 False） ----------
+
+@pytest.fixture
+def py314(monkeypatch):
+    """按 Python 3.14 的行为改写 Path.exists/is_file/is_dir：stat 出任何 OSError 都返回 False。
+    再让指定路径的下一次 stat 返回 EIO。"""
+    import os
+    import stat as st
+    real_stat = os.stat
+    once: set[str] = set()
+
+    def fake_stat(path, *a, **k):
+        key = os.fspath(path)
+        if key in once:
+            once.discard(key)
+            raise OSError(5, "Input/output error", key)
+        return real_stat(path, *a, **k)
+
+    def quiet(check):
+        def f(self, *a, **k):
+            try:
+                return check(os.stat(self).st_mode)
+            except OSError:
+                return False
+        return f
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(Path, "exists", quiet(lambda m: True))
+    monkeypatch.setattr(Path, "is_file", quiet(st.S_ISREG))
+    monkeypatch.setattr(Path, "is_dir", quiet(st.S_ISDIR))
+    return lambda path: once.add(os.fspath(path))
+
+
+def test_eio_during_scan_does_not_let_a_truncated_local_file_overwrite_the_backup(data, tmp_path, py314):
+    _xml(data / "raw", "20261120_091000_111.xml", GOOD[:200])
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    there = _xml(dest / "raw", "20261120_091000_111.xml")
+    py314(there)
+    backup.run([dest], keep=5, now=NOW)
+    assert there.read_text(encoding="utf-8") == GOOD
+
+
+def test_replacing_rechecks_that_the_backup_copy_is_really_bad(data, tmp_path, monkeypatch):
+    """扫描漏掉了目的地已有的好副本：复制时发现它在，就当场核对，好的不替换。"""
+    _xml(data / "raw", "20261120_091000_111.xml", GOOD[:200])
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    there = _xml(dest / "raw", "20261120_091000_111.xml")
+    real_files = raw.xml_files
+    monkeypatch.setattr(raw, "xml_files", lambda folder: {} if folder == dest / "raw" else real_files(folder))
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert there.read_text(encoding="utf-8") == GOOD
+    assert res.copied == [] and any("不替换" in e for e in res.errors)
+
+
+def test_replacement_must_itself_be_a_complete_report(data, tmp_path):
+    _xml(data / "raw", "20261120_091000_111.xml", NAV_ONLY)
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    there = _xml(dest / "raw", "20261120_091000_111.xml", GOOD[:300])
+    backup.run([dest], keep=5, now=NOW)
+    assert there.read_text(encoding="utf-8") == GOOD[:300]  # 本机这份也不完整，不拿它替换
+
+
+def test_eio_while_checking_a_pending_copy_keeps_the_marker(data, tmp_path, py314):
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    wrong = _xml(dest / "raw", "20261010_091000_111.xml", WRONG_NAV)
+    marker = backup._pending_marker(wrong)
+    marker.write_text(REAL_SHA(FIXTURES / "ledger_a.xml"), encoding="ascii")
+    good = _xml(dest / "raw", "20261014_091000_111.xml")
+    py314(wrong)
+    first = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert marker.exists() and wrong.exists() and good.exists()
+    assert first.removed == [] and any("待复核" in e for e in first.errors)
+    second = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert not wrong.exists() and not marker.exists()
+    assert good.read_text(encoding="utf-8") == GOOD
+    assert any("校验值对不上" in e for e in second.errors)
+
+
+def test_scan_counts_a_file_it_cannot_stat_and_keeps_its_month(data, tmp_path, py314):
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    early = _xml(dest / "raw", "20261001_091000_111.xml")
+    _xml(dest / "raw", "20261002_091000_111.xml")
+    py314(early)
+    assert set(raw.xml_files(dest / "raw")) == {"20261001_091000_111.xml", "20261002_091000_111.xml"}
