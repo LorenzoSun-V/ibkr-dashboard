@@ -86,3 +86,33 @@ def test_trades_orders_and_ranking():
 
     ranking = trades.build_ranking(rows, fx, {"U1": "USD"})
     assert [(r["name"], r["pnl"]) for r in ranking] == [("TSLA Call", 12138.5)]
+
+
+def test_rolling_window_keeps_deposit_on_starting_nav_day(tmp_path, monkeypatch):
+    """IBKR 的 NAV 段会带一行 fromDate 前一天的期初净值。窗口滑过入金日后，
+    那天的入金不能被删掉（否则入金会被算成盈利）。"""
+    from app import db
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "db_path", tmp_path / "t.db")
+
+    def stmt(frm, navs, deposits):
+        nav = "".join(f'<EquitySummaryByReportDateInBase currency="USD" reportDate="{d}" total="{v}" />' for d, v in navs)
+        cash = "".join(f'<CashTransaction currency="USD" fxRateToBase="1" type="Deposits/Withdrawals" amount="{a}" '
+                       f'reportDate="{d}" levelOfDetail="DETAIL" />' for d, a in deposits)
+        return (f'<FlexQueryResponse><FlexStatements count="1"><FlexStatement accountId="U1" fromDate="{frm}" '
+                f'toDate="20260806"><EquitySummaryInBase>{nav}</EquitySummaryInBase>'
+                f'<CashTransactions>{cash}</CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>')
+
+    first = stmt("20260804", [("20260803", 1000), ("20260804", 1500), ("20260805", 1500), ("20260806", 1500)],
+                 [("20260804", 500)])
+    # 第二天窗口前移一天：期初净值行落在 8/04（入金日），但流水只从 8/05 起
+    second = stmt("20260805", [("20260804", 1500), ("20260805", 1500), ("20260806", 1500)], [])
+    with db.connect() as conn:
+        for xml in (first, second):
+            (st,) = parse_flex_xml(xml)
+            db.save_statement(conn, st)
+        accounts, nav, flows, fx_rows = db.load_all(conn)
+    assert flows["U1"] == [(date(2026, 8, 4), 500.0)]
+    rows = calc.combined_daily(accounts, nav, flows, calc.FxConverter(fx_rows, "USD"), None)
+    assert calc.summarize(rows)["pnl"] == 0.0
