@@ -106,9 +106,14 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
     if not dates:
         return
     lo, hi = min(dates).isoformat(), max(dates).isoformat()
+    # NAV 段会多给一行 fromDate 前一天的期初净值，但流水和成交只覆盖 fromDate 起的区间。
+    # 删除流水/成交时不能用 NAV 的最早日期，否则滚动的 365 天窗口每天都会把
+    # 刚滑出窗口那天的入金删掉，入金被算成盈利。
+    period = [d for d in [st.from_date, st.to_date, *(f[0] for f in st.flows)] if d] or dates
+    f_lo, f_hi = min(period).isoformat(), max(period).isoformat()
 
     conn.execute("DELETE FROM nav WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, lo, hi))
-    conn.execute("DELETE FROM flows WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, lo, hi))
+    conn.execute("DELETE FROM flows WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, f_lo, f_hi))
     conn.executemany(
         "INSERT INTO nav (account_id, date, nav) VALUES (?, ?, ?)",
         [(st.account_id, d.isoformat(), v) for d, v in st.nav.items()],
@@ -119,8 +124,8 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
     )
     if st.trades is not None:
         t_dates = [t["trade_date"] for t in st.trades]
-        t_lo = min([lo, *t_dates])
-        t_hi = max([hi, *t_dates])
+        t_lo = min([f_lo, *t_dates])
+        t_hi = max([f_hi, *t_dates])
         conn.execute("DELETE FROM trades WHERE account_id = ? AND trade_date BETWEEN ? AND ?",
                      (st.account_id, t_lo, t_hi))
         cols = TRADE_COLUMNS
