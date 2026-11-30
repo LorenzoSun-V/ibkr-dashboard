@@ -902,3 +902,126 @@ def test_ctrl_c_during_swap_waits_until_the_swap_is_done(data, tmp_path, monkeyp
     assert aside.exists() and _rows(db) == ["committed"]
     assert "收到 Ctrl+C" in capsys.readouterr().err
     assert signal.getsignal(signal.SIGINT) is not None  # 恢复了原来的处理
+
+
+# ---------- 第四轮审查补的情况 ----------
+
+def test_restore_uses_the_snapshot_it_checked(data, tmp_path, monkeypatch):
+    """核对之后、解包之前同名 zip 被换掉：解出的必须是核对过的那份内容。"""
+    import io
+    import json
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    # 另一份能通过 SQLite 完整性检查、但和清单校验值对不上的库
+    other = tmp_path / "other.db"
+    conn = sqlite3.connect(other)
+    conn.execute("CREATE TABLE t (v TEXT)")
+    conn.execute("INSERT INTO t VALUES ('swapped')")
+    conn.commit()
+    conn.close()
+    with zipfile.ZipFile(snap) as src:
+        manifest = src.read("manifest.json")
+    swapped = tmp_path / "swapped.zip"
+    with zipfile.ZipFile(swapped, "w") as zf:
+        zf.writestr("ibkr.db", other.read_bytes())
+        zf.writestr("manifest.json", manifest)
+    assert json.loads(manifest)["files"]["ibkr.db"]
+
+    reads = []
+    real_read = Path.read_bytes
+
+    def read_bytes(self):
+        reads.append(self)
+        if self == snap and len([r for r in reads if r == snap]) > 1:
+            return real_read(swapped)  # 第二次读拿到的是换过的包
+        return real_read(self)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    real_zip = zipfile.ZipFile
+
+    def zf_open(file, *a, **k):
+        if not isinstance(file, io.BytesIO) and Path(file) == snap:
+            return real_zip(swapped, *a, **k)  # 直接按路径打开的也拿到换过的包
+        return real_zip(file, *a, **k)
+    monkeypatch.setattr(backup.zipfile, "ZipFile", zf_open)
+    db = data / "ibkr.db"
+    backup.restore(snap, db, now=datetime(2026, 12, 1, 9, 0))
+    assert _rows(db) == ["committed"]
+    assert [r for r in reads if r == snap] == [snap]  # 只读了一次
+
+
+def test_unpack_rejects_a_zip_whose_database_does_not_match_the_manifest(data, tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    snap = backup.run([dest], keep=5, now=NOW)[str(dest)].snapshot
+    other = tmp_path / "other.db"
+    conn = sqlite3.connect(other)
+    conn.execute("CREATE TABLE t (v TEXT)")
+    conn.commit()
+    conn.close()
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(snap) as src, zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("ibkr.db", other.read_bytes())
+        zf.writestr("manifest.json", src.read("manifest.json"))
+    with pytest.raises(backup.BackupError, match="校验值"):
+        backup.restore(bad, data / "ibkr.db")
+    assert _rows(data / "ibkr.db") == ["committed"]
+
+
+def test_new_snapshot_that_fails_to_read_back_is_kept(data, tmp_path, monkeypatch):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    old = backup.run([dest], keep=1, now=datetime(2026, 11, 1, 12, 40))[str(dest)].snapshot
+    new = dest / "ibkr-dashboard-20261102-124000.zip"
+    _fail_reading(monkeypatch, new, OSError(5, "Input/output error"))
+    res = backup.run([dest], keep=1, now=datetime(2026, 11, 2, 12, 40))[str(dest)]
+    assert new.exists() and old.exists()  # 新的留着待复核，这次也不轮换掉旧的
+    assert any("待下次复核" in e for e in res.errors)
+    monkeypatch.setattr(Path, "read_bytes", REAL_READ)
+    assert backup.verify(new) == []
+    backup.run([dest], keep=2, now=datetime(2026, 11, 3, 12, 40))
+    assert not old.exists() and new.exists()  # 能读了以后按正常规则轮换
+
+
+def test_new_raw_copy_that_fails_to_read_back_is_kept(data, tmp_path, monkeypatch):
+    _xml(data / "raw", "20261120_091000_111.xml")
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    target = dest / "raw" / "20261120_091000_111.xml"
+    real_sha = backup._sha256
+    calls = []
+
+    def sha(path):
+        if Path(path) == target and not calls:
+            calls.append(path)
+            raise OSError(5, "Input/output error")
+        return real_sha(path)
+    monkeypatch.setattr(backup, "_sha256", sha)
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert any("待下次复核" in e for e in res.errors)
+    assert target.read_text(encoding="utf-8") == GOOD
+    again = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert again.errors == [] and again.copied == []  # 下次读得到，是好的，就不再动它
+
+
+def test_unreadable_recent_file_keeps_the_older_files_of_its_month(data, tmp_path, monkeypatch):
+    """11 月 30 日运行，同一 Query 有 10/10、10/14、10/31 三份；10/31 在 30 天内但读不了。"""
+    dest = tmp_path / "dest"
+    (dest / "raw").mkdir(parents=True)
+    names = ["20261010_091000_111.xml", "20261014_091000_111.xml", "20261031_091000_111.xml"]
+    for n in names:
+        _xml(dest / "raw", n)
+    _fail_reading(monkeypatch, dest / "raw" / names[2], OSError(5, "Input/output error"))
+    res = backup.run([dest], keep=5, now=NOW)[str(dest)]
+    assert res.removed == []
+    assert sorted(p.name for p in (dest / "raw").iterdir()) == names
+    assert any(names[2] in e and "读不了" in e for e in res.errors)
+    monkeypatch.setattr(Path, "read_bytes", REAL_READ)
+    again = backup.run([dest], keep=5, now=datetime(2026, 11, 30, 23, 40))[str(dest)]
+    assert again.removed == ["20261014_091000_111.xml"]
+
+
+def test_plan_month_across_the_30_day_line():
+    names = ["20261010_091000_111.xml", "20261014_091000_111.xml", "20261031_091000_111.xml"]
+    assert raw.plan(names, TODAY, lambda n: True) == {names[0], names[2]}
+    assert raw.plan(names, TODAY, lambda n: None if n == names[2] else True) == set(names)

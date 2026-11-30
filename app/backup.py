@@ -139,10 +139,13 @@ def _publish(staged_db: Path, manifest: dict, dest: Path, stamp: str, keep: int,
     with zipfile.ZipFile(final, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(staged_db, DB_NAME)
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
-    problems = verify(final)
-    if problems:
+    state = _snapshot_state(final)
+    if state == "unreadable":
+        # 读回时出了 I/O 错误，内容可能是好的：留着，下次轮换时能读了自然会核对；这次不轮换
+        raise BackupError(f"{final.name} 写完读回时出错，先留着待下次复核，这次没有清理旧快照")
+    if state == "broken":
         final.unlink(missing_ok=True)
-        raise BackupError(f"写到 {dest} 的快照是坏的：{'，'.join(problems)}")
+        raise BackupError(f"写到 {dest} 的快照是坏的：{'，'.join(verify(final)) or '核对没通过'}")
     _rotate(dest, keep, now, result)
     return final
 
@@ -184,11 +187,19 @@ def _copy_checked(src: Path, target: Path, *, require_valid: bool, valid: _Valid
     else:
         try:
             shutil.copyfile(src, target)
-            if _sha256(target) != _sha256(src):
-                raise BackupError("复制后校验值不一致")
         except BaseException:
-            target.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)  # 没写完的新文件：源文件还在本机，删了不丢东西
             raise
+        expected = _sha256(src)
+        try:
+            got = _sha256(target)
+        except OSError as exc:
+            # 读回出错，不能确认内容是坏的：留着，下次同步时能读了再核对（坏了会被本机的好副本替换）
+            valid.forget(target)
+            raise BackupError(f"复制完读回时出错（{exc}），先留着待下次复核") from None
+        if got != expected:
+            target.unlink(missing_ok=True)
+            raise BackupError("复制后校验值不一致")
     valid.forget(target)
 
 
@@ -389,17 +400,35 @@ def _check_db(path: Path) -> None:
 
 
 def unpack(snapshot: Path, into: Path) -> Path:
-    """核对后把快照里的 ibkr.db 解到一个新的空文件夹，返回解出的数据库路径。"""
-    problems = verify(snapshot)
-    if problems:
-        raise BackupError(f"{snapshot}：{'，'.join(problems)}")
+    """核对后把快照里的 ibkr.db 解到一个新的空文件夹，返回解出的数据库路径。
+
+    快照只读一次：核对和解包用的是内存里同一份内容，核对完以后文件被换掉也不影响；
+    写出来的数据库再和清单里的校验值比一遍。"""
     if into.exists() and any(into.iterdir()):
         raise BackupError(f"{into} 不是空文件夹")
+    try:
+        data = snapshot.read_bytes()
+    except OSError as exc:
+        raise BackupError(f"{snapshot} 读不了：{exc}") from None
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            problems = _zip_problems(zf)
+            if problems:
+                raise BackupError(f"{snapshot}：{'，'.join(problems)}")
+            digest = _manifest_files(zf)[DB_NAME]
+            body = zf.read(DB_NAME)
+    except BackupError:
+        raise
+    except Exception as exc:  # noqa: BLE001  内容坏了
+        raise BackupError(f"{snapshot}：不是完整的快照：{type(exc).__name__}: {exc}") from None
     into.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(snapshot) as zf:
-        zf.extract(DB_NAME, into)
-    _check_db(into / DB_NAME)
-    return into / DB_NAME
+    out = into / DB_NAME
+    out.write_bytes(body)
+    if _sha256(out) != digest:
+        out.unlink(missing_ok=True)
+        raise BackupError(f"解出的 {DB_NAME} 和清单的校验值对不上")
+    _check_db(out)
+    return out
 
 
 class RestoreError(BackupError):
@@ -423,16 +452,13 @@ def restore(snapshot: Path, db_path: Path, now: datetime | None = None,
 
 
 def _restore(snapshot: Path, db_path: Path, now: datetime) -> Path:
-    problems = verify(snapshot)
-    if problems:
-        raise BackupError(f"{snapshot}：{'，'.join(problems)}")
     stamp = now.strftime("%Y%m%d-%H%M%S")
     aside = db_path.with_name(f"{db_path.name}.before-restore-{stamp}")
     if any(Path(f"{aside}{suffix}").exists() for suffix in ("", *SIDECARS)):
         raise BackupError(f"{aside} 已经存在")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=db_path.parent) as tmp:
-        fresh = unpack(snapshot, Path(tmp))  # 已核对校验值、完整性和非空
+        fresh = unpack(snapshot, Path(tmp))  # 读一次快照，核对校验值、完整性和非空后才解出
         with _hold_sigint():
             _swap(db_path, fresh, aside)
     return aside

@@ -77,23 +77,26 @@ def plan(names: Iterable[str], today: date, valid: Callable[[str], bool | None])
     就整组都留：读不了的那份可能正是该留的最早一份，等下次能读了再判断。"""
     cutoff = today - timedelta(days=KEEP_DAYS)
     keep: set[str] = set()
-    groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    groups: dict[tuple[str, str], list[tuple[str, bool]]] = defaultdict(list)
     for name in names:
         parsed = parse_name(name)
         if parsed is None:
             continue
         day, qid = parsed
-        if day >= cutoff:
+        recent = day >= cutoff
+        if recent:
             keep.add(name)
-        else:
-            groups[(day.strftime("%Y-%m"), qid)].append(name)
+        # 最近 30 天的也进分组：跨 30 天分界的月份里，它读不了同样要让同月更早的文件整组留着
+        groups[(day.strftime("%Y-%m"), qid)].append((name, recent))
     for members in groups.values():
-        members.sort()  # 文件名以日期时间开头，按名字排就是按时间排
-        states = [valid(n) for n in members]
-        if None in states or True not in states:
-            keep.update(members)  # 有读不了的，或者没有一份能用：宁可多留
+        older = sorted(n for n, recent in members if not recent)  # 文件名以日期时间开头，按名字排就是按时间排
+        if not older:
+            continue
+        states = [valid(n) for n in older]
+        if None in states or True not in states or any(valid(n) is None for n, recent in members if recent):
+            keep.update(older)  # 有读不了的，或者没有一份能用：宁可多留
         else:
-            keep.add(members[states.index(True)])
+            keep.add(older[states.index(True)])
     return keep
 
 
