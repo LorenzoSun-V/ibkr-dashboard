@@ -116,3 +116,59 @@ def test_rolling_window_keeps_deposit_on_starting_nav_day(tmp_path, monkeypatch)
     assert flows["U1"] == [(date(2026, 8, 4), 500.0)]
     rows = calc.combined_daily(accounts, nav, flows, calc.FxConverter(fx_rows, "USD"), None)
     assert calc.summarize(rows)["pnl"] == 0.0
+
+
+OVERNIGHT_XML = """<FlexQueryResponse><FlexStatements count="1">
+<FlexStatement accountId="U1" fromDate="20261116" toDate="20261117"><Trades>""" + "".join(
+    f'<Trade currency="USD" assetCategory="STK" symbol="GOOG" conid="1" tradeDate="20261117" dateTime="{dt}" '
+    f'buySell="BUY" quantity="1" tradePrice="100" ibOrderID="{order}" transactionID="{i}" levelOfDetail="EXECUTION" />'
+    for i, (dt, order) in enumerate([
+        ("20261117;105549", "day"), ("20261116;221535", "night"),
+        ("20261117;000105", "midnight"), ("20261116;235950", "midnight")])
+) + "</Trades></FlexStatement></FlexStatements></FlexQueryResponse>"
+
+
+def test_overnight_orders_use_execution_date(tmp_path, monkeypatch):
+    """夜盘成交记入下一个交易日，订单要按实际成交时间显示和排序，区间筛选仍按交易日。"""
+    from app import db, trades
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "db_path", tmp_path / "t.db")
+    (st,) = parse_flex_xml(OVERNIGHT_XML)
+    with db.connect() as conn:
+        db.save_statement(conn, st)
+        rows = db.load_trades(conn, None, "2026-11-17", "2026-11-17")
+        assert db.load_trades(conn, None, "2026-11-16", "2026-11-16") == []
+    orders = trades.build_orders(rows, calc.FxConverter([], "USD"), {"U1": "USD"})
+    assert [(o["date"], o["time"], o["last_date"]) for o in orders] == [
+        ("2026-11-17", "10:55:49", "2026-11-17"),
+        ("2026-11-16", "23:59:50", "2026-11-17"),
+        ("2026-11-16", "22:15:35", "2026-11-16"),
+    ]
+    assert {o["trade_date"] for o in orders} == {"2026-11-17"}
+
+
+def test_old_database_gets_exec_date_column(tmp_path, monkeypatch):
+    import sqlite3
+
+    from app import db, trades
+    from app.config import settings
+
+    path = tmp_path / "old.db"
+    monkeypatch.setattr(settings, "db_path", path)
+    (st,) = parse_flex_xml(OVERNIGHT_XML)
+    with db.connect() as conn:
+        db.save_statement(conn, st)
+    old = sqlite3.connect(path)
+    old.execute("ALTER TABLE trades DROP COLUMN exec_date")
+    old.commit()
+    old.close()
+
+    fx = calc.FxConverter([], "USD")
+    with db.connect() as conn:  # 旧记录没有实际日期，退回交易日
+        rows = db.load_trades(conn, None, None, None)
+        assert len(rows) == 4
+        assert {o["date"] for o in trades.build_orders(rows, fx, {})} == {"2026-11-17"}
+        db.save_statement(conn, st)  # 重新导入后补上
+        rows = db.load_trades(conn, None, None, None)
+        assert trades.build_orders(rows, fx, {})[-1]["date"] == "2026-11-16"

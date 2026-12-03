@@ -48,6 +48,14 @@ def _time(raw: str | None) -> str:
     return ""
 
 
+def _exec_date(row: ET.Element, trade_date: date) -> date:
+    """实际成交日期。夜盘成交会记入下一个交易日，所以 dateTime 的日期可能和 tradeDate 不同。"""
+    try:
+        return parse_date(row.get("dateTime")) or trade_date
+    except ValueError:
+        return trade_date
+
+
 def _parse_trade(row: ET.Element) -> dict | None:
     d = parse_date(row.get("tradeDate") or row.get("dateTime") or row.get("reportDate"))
     qty = _num(row.get("quantity"))
@@ -62,6 +70,7 @@ def _parse_trade(row: ET.Element) -> dict | None:
         "trade_id": trade_id,
         "order_id": row.get("ibOrderID") or row.get("orderID") or trade_id,
         "trade_date": d.isoformat(),
+        "exec_date": _exec_date(row, d).isoformat(),
         "time": _time(row.get("dateTime")),
         "asset": (row.get("assetCategory") or "").upper(),
         "conid": row.get("conid") or row.get("symbol") or "",

@@ -1,6 +1,7 @@
 """订单与已实现盈亏排行。
 
 - 订单：同一账户下 ibOrderID 相同的逐笔成交合并为一个订单（数量求和、按数量加权的成交均价）
+- 订单的显示和排序用实际成交日期（exec_date）；区间筛选、排行和汇率用 IBKR 的交易日（trade_date）
 - 已实现盈亏：IBKR 的 fifoPnlRealized（FIFO 口径，已扣除佣金），按合约（conid）汇总
 金额先用 fxRateToBase 换算到账户基础货币，再换算到展示币种。
 """
@@ -31,6 +32,10 @@ def _to_display(t: dict, amount: float, fx: FxConverter, base_ccy: dict[str, str
     return amount * (t["fx"] or 1.0) * fx.factor(base_ccy.get(t["account_id"]), date.fromisoformat(t["trade_date"]))
 
 
+def _exec_date(t: dict) -> str:
+    return t.get("exec_date") or t["trade_date"]  # 升级前导入的记录没有 exec_date
+
+
 def build_orders(trades: list[dict], fx: FxConverter, base_ccy: dict[str, str]) -> list[dict]:
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for t in trades:
@@ -38,7 +43,7 @@ def build_orders(trades: list[dict], fx: FxConverter, base_ccy: dict[str, str]) 
 
     orders = []
     for (acct, order_id, _, side), fills in groups.items():
-        fills.sort(key=lambda t: (t["trade_date"], t["time"] or ""))
+        fills.sort(key=lambda t: (_exec_date(t), t["time"] or ""))
         first = fills[0]
         qty = sum(t["quantity"] for t in fills)
         avg = sum(t["quantity"] * t["price"] for t in fills) / qty if qty else 0.0
@@ -55,9 +60,10 @@ def build_orders(trades: list[dict], fx: FxConverter, base_ccy: dict[str, str]) 
             "commission": sum(t["commission"] for t in fills),
             "realized": sum(_to_display(t, t["realized"], fx, base_ccy) for t in fills),
             "multiplier": first["multiplier"],
-            "date": first["trade_date"],
+            "date": _exec_date(first),
+            "trade_date": first["trade_date"],
             "time": first["time"],
-            "last_date": fills[-1]["trade_date"],
+            "last_date": _exec_date(fills[-1]),
             "fills": len(fills),
             "order_type": first["order_type"],
             "exchange": first["exchange"],
