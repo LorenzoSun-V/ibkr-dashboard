@@ -23,6 +23,7 @@
   </header>
 
   <div class="banner hidden" id="banner"></div>
+  <div class="issues hidden" id="issues" role="status"></div>
 
   <nav class="chips scroll" id="accountChips"></nav>
 
@@ -44,7 +45,7 @@
   <!-- ============ 首页 ============ -->
   <main id="homeView" class="view">
     <section class="card" id="summaryCard">
-      <div class="range-label" id="rangeLabel"></div>
+      <div class="range-label"><span id="rangeLabel"></span> <span class="tag-pending hidden" id="rangePending"></span></div>
       <div class="headline">
         <div>
           <div class="label">区间盈亏 (<span class="ccy"></span>)</div>

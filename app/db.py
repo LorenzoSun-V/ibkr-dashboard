@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from . import ledger
+from . import issues, ledger
 from .config import settings
 from .parser import AccountStatement, parse_flex_xml
 
@@ -135,8 +135,8 @@ def backfill_flow_ids(conn: sqlite3.Connection, raw_dir: Path) -> int:
     return filled
 
 
-def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, inside, clear) -> tuple[int, int]:
-    """替换一类资金流，返回（跳过的条数，导入了但可能重复的条数）。
+def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, inside, clear) -> tuple[list, list]:
+    """替换一类资金流，返回（跳过的，导入了但可能重复的），每项是（流水，可能的旧版本所在的日期）。
 
     有 transactionID 的按 ID 替换，不管旧的那笔在哪天，所以更正金额或日期不会变成两笔。
     区间外的行如果没有 ID，或库里还有没 ID 的旧记录可能就是它的更正前版本，就不追加，免得重复入账。
@@ -161,8 +161,13 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
                            (st.account_id, kind)).fetchall()
     old = Counter((r["date"], r["amount"], r["description"]) for r in outside if not r["transaction_id"])
     has_old = bool(old)
-    skipped = doubtful = 0
-    for d, amt, _, desc, tid in flows:
+    # 有 ID 的只可能是没有 ID 的旧记录的更正；没有 ID 的，哪条都有可能
+    no_id_days = [r["date"] for r in outside if not r["transaction_id"]]
+    all_days = [r["date"] for r in outside]
+    skipped, doubtful = [], []
+    for flow in flows:
+        d, amt, _, desc, tid = flow
+        related = no_id_days if tid else all_days
         key = (d.isoformat(), amt, desc)
         if inside(d):
             if tid in known:
@@ -171,8 +176,8 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
                 seen[key] -= 1  # 上次导入时就有
             elif not tid and seen_by_id[key]:
                 seen_by_id[key] -= 1
-            elif has_old if tid else outside:
-                doubtful += 1
+            elif related:
+                doubtful.append((flow, related))
         elif tid not in known:
             if old[key]:  # 和没有 ID 的旧记录完全相同，就是同一笔：补上 ID
                 old[key] -= 1
@@ -182,7 +187,7 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
                                  "AND COALESCE(transaction_id, '') = '' LIMIT 1)", (tid, st.account_id, kind, *key))
                 continue
             if not tid or has_old:
-                skipped += 1
+                skipped.append((flow, related))
                 continue
         conn.execute("INSERT INTO flows (account_id, date, amount, kind, description, transaction_id) "
                      "VALUES (?, ?, ?, ?, ?, ?)", (st.account_id, key[0], amt, kind, desc, tid or None))
@@ -196,6 +201,7 @@ def connect():
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     conn.executescript(ledger.SCHEMA)
+    conn.executescript(issues.SCHEMA)
     try:
         _migrate(conn)
         yield conn
@@ -212,6 +218,8 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         "ON CONFLICT(account_id) DO UPDATE SET base_currency = COALESCE(excluded.base_currency, base_currency)",
         (st.account_id, st.base_currency),
     )
+
+    issues.seed_coverage(conn, st.account_id)
 
     def clear(table: str, column: str, own_dates: list[str], extra: str = "", args: tuple = ()) -> None:
         """删掉这一类在报表声明的区间（fromDate~toDate）里的旧数据。
@@ -239,9 +247,13 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
     for kind in sorted(st.complete & {"cash", "transfer"}):
         label = "Cash Transactions" if kind == "cash" else "Transfers"
         skipped, doubtful = _save_flows(conn, st, kind, inside, clear)
-        warn_skipped(label, skipped)
+        warn_skipped(label, len(skipped))
+        for reason, found in (("skipped", skipped), ("doubtful", doubtful)):
+            for (d, amt, _, desc, tid), related in found:
+                issues.add_row_issue(conn, st.account_id, kind, reason, (d.isoformat(), amt, desc, tid),
+                                     d.isoformat(), amt, related)
         if doubtful:
-            st.warnings.append(f"{label} 新导入的 {doubtful} 条记录可能是报表区间外某笔旧记录的更正，"
+            st.warnings.append(f"{label} 新导入的 {len(doubtful)} 条记录可能是报表区间外某笔旧记录的更正，"
                                "缺少交易 ID 无法确认，请核对那笔旧记录有没有重复入账、该不该撤掉")
     if st.trades is not None:
         clear("trades", "trade_date", [t["trade_date"] for t in st.trades])
@@ -249,6 +261,10 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         rows = [t for t in st.trades if t["has_id"] or inside(date.fromisoformat(t["trade_date"])) or conn.execute(
             "SELECT 1 FROM trades WHERE account_id = ? AND trade_id = ?", (st.account_id, t["trade_id"])).fetchone()]
         warn_skipped("Trades", len(st.trades) - len(rows))
+        kept = {t["trade_id"] for t in rows}
+        for t in st.trades:
+            if t["trade_id"] not in kept:
+                issues.add_row_issue(conn, st.account_id, "trades", "skipped", (t["trade_id"],), t["trade_date"], None, [])
         cols = TRADE_COLUMNS
         conn.executemany(
             f"INSERT OR REPLACE INTO trades (account_id, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})",
@@ -258,6 +274,7 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         "INSERT OR REPLACE INTO fx (date, from_ccy, to_ccy, rate) VALUES (?, ?, ?, ?)",
         [(d.isoformat(), f, t, r) for d, f, t, r in st.fx if r],
     )
+    issues.update_stale(conn, st)
 
 
 def log_fetch(conn: sqlite3.Connection, ok: bool, message: str) -> None:

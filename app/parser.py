@@ -124,6 +124,8 @@ class AccountStatement:
     # 这份报表能完整给出哪几类数据（"nav" / "cash" / "transfer" / "trades"），只有这几类会覆盖已有数据。
     # 勾选了 section 但期间内没有记录（空标签）也算完整，NAV 除外；没勾选，或有任何一条明细读不全的不算
     complete: set[str] = field(default_factory=set)
+    # 报表里有、但读不全的那几类
+    unreadable: set[str] = field(default_factory=set)
     # 逐笔成交；None 表示没有勾选 Trades section，或明细读不全（此时不应覆盖已有成交数据）
     trades: list[dict] | None = None
 
@@ -209,6 +211,7 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             if section is None:
                 return
             if unreadable or (len(section) and not readable):
+                acct.unreadable.add(kind)
                 what = f"有 {unreadable} 条明细读不全" if unreadable else "有记录但没有明细"
                 acct.warnings.append(f"{label} {what}，这一类这次没有更新，已有数据保持不变。请在该 section 中{hint}")
             else:
