@@ -111,22 +111,27 @@ def _covered(conn, account_id: str, kind: str) -> list[Range]:
 def _mismatched(conn, st, before: Before, period: Range) -> dict[str, list[Range]]:
     """盈亏变了、但净值和出入金只有一边是这份报表给的日子，按没更新的那一类归类。
 
-    只看盈亏真的变了的日子：一笔入金会让之后每天的净值都变，但只有入账那天的盈亏会错。
+    第一次出现的净值日，只要流水没拿全就算，哪怕盈亏是 0：入金可能正好和亏损抵消。
+    以前就有的日子，只看盈亏真的变了的：一笔入金会让之后每天的净值都变，但只有入账那天的盈亏会错。
     一天的盈亏要减掉上一个 NAV 日之后到当天的全部流水，所以周一要连周末一起检查，缺口记在没拿到流水的那几天。"""
     out: dict[str, list[Range]] = {k: [] for k in KINDS}
-    # 这份报表完整给出的流水区间；第一次出现的净值，以前导入过的流水也算数，被修订的净值则不算
+    # 这份报表完整给出的流水区间
     given = {k: [period] if k in st.complete else [] for k in FLOW_KINDS}
     covered = {k: _covered(conn, st.account_id, k) for k in FLOW_KINDS}
     nav_given = "nav" in st.complete
 
     for d, (prev, change, flow) in _days(conn, st.account_id).items():
-        _, old_change, old_flow = before.days.get(d, (None, 0.0, 0.0))
+        if d not in before.days:
+            # 以前导入过的流水也算数
+            for kind in FLOW_KINDS:
+                out[kind] += subtract([(prev + DAY, d)], given[kind] + covered[kind])
+            continue
+        _, old_change, old_flow = before.days[d]
         if abs((change - flow) - (old_change - old_flow)) < 0.005:
             continue
         if abs(change - old_change) >= 0.005:
             for kind in FLOW_KINDS:
-                known = given[kind] if d in before.days else given[kind] + covered[kind]
-                out[kind] += subtract([(prev + DAY, d)], known)
+                out[kind] += subtract([(prev + DAY, d)], given[kind])
         # 本来就待核对的日子补上了出入金，是在修正，不算净值没更新
         if abs(flow - old_flow) >= 0.005 and not (
                 nav_given and (period[0] <= d <= period[1] or d in st.nav)) and not any(

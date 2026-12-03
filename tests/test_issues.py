@@ -279,3 +279,19 @@ def test_new_nav_uses_flows_that_were_already_imported():
     save(OK, stmt("0806", "0809", None, cash=[("0808", 500, "a")]), stmt("0810", "0810", [("0810", 1500)]))
     assert not [x for x in shown() if x[1] != "nav"] and pending() == []
     assert web.get("/api/summary").json()["pnl"] == 0.0
+
+
+def test_new_flat_monday_is_marked_when_the_weekend_is_not_covered():
+    """周一净值和周五持平，也可能是周末入金 500、同时亏了 500。"""
+    save(stmt("0803", "0807", [("0803", 1000), ("0807", 1000)]), stmt("0810", "0810", [("0807", 1000), ("0810", 1000)]))
+    gap = [["2026-08-08", "2026-08-09"]]
+    assert shown() == [("U1", "cash", "gap", gap), ("U1", "transfer", "gap", gap)]
+    assert pending() == ["2026-08-10"]
+    save(stmt("0808", "0809", None, cash=[("0808", 500, "a")]))
+    assert shown() == [] and pending() == []
+    assert web.get("/api/summary").json()["pnl"] == -500.0
+
+
+def test_new_flat_monday_with_the_weekend_covered_is_not_marked():
+    save(stmt("0803", "0807", [("0803", 1000), ("0807", 1000)]), stmt("0804", "0810", [("0807", 1000), ("0810", 1000)]))
+    assert shown() == [] and pending() == []
