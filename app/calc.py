@@ -57,6 +57,7 @@ def account_daily(nav: dict[date, float], flows: list[tuple[date, float]]):
         prev_nav, cur_nav = nav[prev], nav[cur]
         rows.append({
             "date": cur,
+            "prev": prev,
             "nav": cur_nav,
             "flow": flow,
             "pnl": cur_nav - prev_nav - flow,
@@ -65,21 +66,26 @@ def account_daily(nav: dict[date, float], flows: list[tuple[date, float]]):
     return rows
 
 
-def combined_daily(accounts, nav, flows, fx: FxConverter, selected: list[str] | None):
-    """多账户合并后的每日数据，按日期升序。"""
+def combined_daily(accounts, nav, flows, fx: FxConverter, selected: list[str] | None, unreliable=None):
+    """多账户合并后的每日数据，按日期升序。
+
+    unreliable：{账户: [(起, 止), ...]}，这些日期的出入金不完整，涉及到的那天标为 pending（待核对）。"""
     ids = [a for a in (selected or accounts.keys()) if a in nav]
     by_date: dict[date, dict] = {}
     for acct in ids:
         ccy = accounts.get(acct)
         for row in account_daily(nav[acct], flows.get(acct, [])):
             k = fx.factor(ccy, row["date"])
-            agg = by_date.setdefault(row["date"], {"pnl": 0.0, "denom": 0.0, "flow": 0.0, "accounts": {}})
+            agg = by_date.setdefault(row["date"], {"pnl": 0.0, "denom": 0.0, "flow": 0.0, "accounts": {}, "pending": False})
+            # 当日盈亏算的是上一个 NAV 日之后到当天，周末的出入金也算在周一
+            pending = any(s <= row["date"] and e > row["prev"] for s, e in (unreliable or {}).get(acct, []))
+            agg["pending"] |= pending
             pnl, denom = row["pnl"] * k, row["denom"] * k
             agg["pnl"] += pnl
             agg["denom"] += denom
             agg["flow"] += row["flow"] * k
             agg["accounts"][acct] = {"pnl": pnl, "ret": pnl / denom if denom > 0 else None,
-                                     "nav": row["nav"] * k}
+                                     "nav": row["nav"] * k, "pending": pending}
 
     # 合并 NAV：对缺失日期的账户使用最近一次 NAV（前向填充）
     nav_sorted = {a: (sorted(nav[a]), [nav[a][d] for d in sorted(nav[a])]) for a in ids}
@@ -99,6 +105,7 @@ def combined_daily(accounts, nav, flows, fx: FxConverter, selected: list[str] | 
             "flow": agg["flow"],
             "nav": total_nav,
             "accounts": agg["accounts"],
+            "pending": agg["pending"],
         })
     return result
 
@@ -122,8 +129,9 @@ def summarize(rows):
         "days": len(rows),
         "win_days": sum(1 for p in pnls if p > 0),
         "loss_days": sum(1 for p in pnls if p < 0),
-        "best": {"date": best["date"], "pnl": best["pnl"]},
-        "worst": {"date": worst["date"], "pnl": worst["pnl"]},
+        "best": {"date": best["date"], "pnl": best["pnl"], "pending": best["pending"]},
+        "worst": {"date": worst["date"], "pnl": worst["pnl"], "pending": worst["pending"]},
+        "pending_days": sum(1 for r in rows if r["pending"]),
         "net_flow": sum(r["flow"] for r in rows),
         "end_nav": rows[-1]["nav"],
     }
@@ -137,5 +145,6 @@ def group_by(rows, key_len: int):
     out = []
     for k in sorted(groups):
         s = summarize(groups[k])
-        out.append({"period": k, "pnl": s["pnl"], "ret": s["twr"], "days": s["days"]})
+        out.append({"period": k, "pnl": s["pnl"], "ret": s["twr"], "days": s["days"],
+                    "pending_days": s["pending_days"]})
     return out

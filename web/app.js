@@ -45,6 +45,7 @@ function fmtPct(v) {
 }
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cls = (v) => (v > 0 ? "up" : v < 0 ? "down" : "");
+const tone = (v, pending) => (pending ? "" : cls(v));   // 待核对的数字不用涨跌色，免得看成真的赚了
 const pad = (n) => String(n).padStart(2, "0");
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const accountName = (id) => {
@@ -87,6 +88,53 @@ async function loadMeta() {
     .map((c) => `<button data-acct="${c.id}" class="${c.id === state.account ? "active" : ""}">${c.label}</button>`)
     .join("");
   $("#accountChips").classList.toggle("hidden", m.accounts.length < 2);
+  renderIssues();
+}
+
+// ---------- 数据问题 ----------
+const KIND_NAMES = { nav: "每日净值", cash: "银行出入金", transfer: "账户划转", trades: "成交记录" };
+const SECTION_HINTS = {
+  nav: "Net Asset Value (NAV) in Base，字段 Select All",
+  cash: "Cash Transactions（Deposits & Withdrawals、Detail），字段 Select All",
+  transfer: "Transfers，字段 Select All",
+  trades: "Trades（Execution），字段 Select All",
+};
+const KIND_EFFECTS = {
+  nav: "这些日期的收益可能缺失或不是最新，和出入金对不上的日子已标为「待核对」。",
+  cash: "这段收益可能把入金算成盈利，已标为「待核对」。",
+  transfer: "这段收益可能把转入算成盈利，已标为「待核对」。",
+  trades: "订单和盈亏排行可能不全，收益日历不受影响。",
+};
+const fmtRanges = (ranges) => {
+  const all = ranges.map(([s, e]) => (s === e ? s : `${s} ~ ${e}`));
+  return all.length > 4 ? `${all.slice(0, 4).join("、")} 等 ${all.length} 段` : all.join("、");
+};
+const isFlow = (kind) => kind === "cash" || kind === "transfer";
+
+function issueHtml(x) {
+  const acct = state.meta.accounts.find((a) => a.id === x.account_id);
+  const who = state.meta.accounts.length > 1 ? `${esc(acct?.alias || x.account_id)}：` : "";
+  const kind = KIND_NAMES[x.kind];
+  if (x.dismissable) {
+    const what = `${x.date} 的一笔${kind}${x.amount == null ? "" : ` ${fmtFull(x.amount)} ${esc(acct?.currency || "")}`}`;
+    const title = x.reason === "skipped" ? `${what}没有导入` : `${what}可能重复入账`;
+    const why = x.reason === "skipped" ? "它在报表区间之外，分不清是新的一笔，还是某笔旧记录的更正。"
+      : "它可能是某笔旧记录的更正，旧的那笔也许该撤掉。";
+    return `<div class="issue"><b>${who}${title}</b>
+      <p>${why}${isFlow(x.kind) ? `涉及 ${fmtRanges(x.ranges)}，这些日期的收益已标为「待核对」。` : ""}请对照 IBKR 的报表核对。</p>
+      <button class="btn" data-issue="${x.id}">已核对，不再提示</button></div>`;
+  }
+  const title = x.ranges.length ? `${kind}没有更新：${fmtRanges(x.ranges)}` : `${kind}这次没能更新`;
+  const effect = x.ranges.length ? KIND_EFFECTS[x.kind] : "已有数据保持不变，目前没有新的日期受影响。";
+  const fix = x.reason === "gap" ? "最近的报表没有覆盖到这些日期，请导出包含它们的 XML，用 app.fetch --file 导入。"
+    : `${x.reason === "missing" ? "报表里没有这部分" : "报表里的明细读不全"}，请在 Flex Query 中检查 ${SECTION_HINTS[x.kind]}，再点右上角刷新。`;
+  return `<div class="issue"><b>${who}${title}</b><p>${effect}${fix}</p></div>`;
+}
+
+function renderIssues() {
+  const list = (state.meta.issues || []).filter((x) => !state.account || x.account_id === state.account);
+  $("#issues").innerHTML = list.map(issueHtml).join("");
+  $("#issues").classList.toggle("hidden", !list.length);
 }
 
 async function loadData() {
@@ -150,6 +198,8 @@ async function renderSummary() {
   const s = await api(`/api/summary?${rangeQuery()}`);
 
   const set = (id, html, c = "") => { const el = $(id); el.innerHTML = html; el.className = c; };
+  $("#rangePending").textContent = s?.pending_days ? `含 ${s.pending_days} 天待核对` : "";
+  $("#rangePending").classList.toggle("hidden", !s?.pending_days);
   if (!s) {
     $("#rangeLabel").textContent = "该区间没有数据";
     ["#sumPnl", "#sumRet", "#winDays", "#lossDays", "#bestDay", "#worstDay", "#netFlow", "#endNav"].forEach((id) => set(id, "--"));
@@ -157,12 +207,12 @@ async function renderSummary() {
     return;
   }
   $("#rangeLabel").textContent = `${s.start} ~ ${s.end} · ${s.days} 个交易日`;
-  set("#sumPnl", fmtFull(s.pnl), "big " + cls(s.pnl));
-  set("#sumRet", fmtPct(s.twr), "mid " + cls(s.twr));
+  set("#sumPnl", fmtFull(s.pnl), "big " + tone(s.pnl, s.pending_days));
+  set("#sumRet", fmtPct(s.twr), "mid " + tone(s.twr, s.pending_days));
   set("#winDays", `${s.win_days} <small>${((s.win_days / s.days) * 100).toFixed(0)}%</small>`);
   set("#lossDays", `${s.loss_days}`);
-  set("#bestDay", `${fmtMoney(s.best.pnl)} <small>${s.best.date.slice(5)}</small>`, cls(s.best.pnl));
-  set("#worstDay", `${fmtMoney(s.worst.pnl)} <small>${s.worst.date.slice(5)}</small>`, cls(s.worst.pnl));
+  set("#bestDay", `${fmtMoney(s.best.pnl)} <small>${s.best.date.slice(5)}${s.best.pending ? " 待核对" : ""}</small>`, tone(s.best.pnl, s.best.pending));
+  set("#worstDay", `${fmtMoney(s.worst.pnl)} <small>${s.worst.date.slice(5)}${s.worst.pending ? " 待核对" : ""}</small>`, tone(s.worst.pnl, s.worst.pending));
   set("#netFlow", fmtMoney(s.net_flow));
   set("#endNav", fmtMoney(s.end_nav, { sign: false }));
   renderSpark(s.start, s.end);
@@ -180,7 +230,7 @@ function renderSpark(start, end) {
   const x = (i) => (i / (pts.length - 1)) * W;
   const y = (v) => H - 4 - ((v - min) / span) * (H - 8);
   const line = pts.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
-  const color = pts[pts.length - 1] >= 0 ? "var(--up)" : "var(--down)";
+  const color = rows.some((r) => r.pending) ? "var(--muted)" : pts[pts.length - 1] >= 0 ? "var(--up)" : "var(--down)";
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.innerHTML = `
     <line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
@@ -214,7 +264,7 @@ function renderCalendar() {
     const days = new Date(y, m + 1, 0).getDate();
     const rows = [];
     for (let d = 1; d <= days; d++) rows.push(state.daily.get(`${y}-${pad(m + 1)}-${pad(d)}`));
-    const maxAbs = Math.max(0, ...rows.filter(Boolean).map((r) => Math.abs(metricOf(r) || 0)));
+    const maxAbs = Math.max(0, ...rows.filter((r) => r && !r.pending).map((r) => Math.abs(metricOf(r) || 0)));
     const today = iso(new Date());
 
     let html = "日一二三四五六".split("").map((w) => `<div class="wd">${w}</div>`).join("");
@@ -222,9 +272,9 @@ function renderCalendar() {
     for (let d = 1; d <= days; d++) {
       const key = `${y}-${pad(m + 1)}-${pad(d)}`;
       const r = rows[d - 1];
-      const c = ["cell", r && "has", key === today && "today", key === state.selected && "sel"].filter(Boolean).join(" ");
+      const c = ["cell", r && "has", r?.pending && "pending", key === today && "today", key === state.selected && "sel"].filter(Boolean).join(" ");
       html += r
-        ? `<div class="${c}" data-date="${key}" style="${cellStyle(metricOf(r), maxAbs)}"><span class="d">${pad(d)}</span><span class="v ${cls(metricOf(r))}">${cellValue(r)}</span></div>`
+        ? `<div class="${c}" data-date="${key}" style="${r.pending ? "" : cellStyle(metricOf(r), maxAbs)}"><span class="d">${pad(d)}</span><span class="v ${tone(metricOf(r), r.pending)}">${cellValue(r)}</span>${r.pending ? `<span class="p">待核对</span>` : ""}</div>`
         : `<div class="${c}"><span class="d">${pad(d)}</span></div>`;
     }
     cal.innerHTML = `<div class="grid">${html}</div>`;
@@ -238,9 +288,9 @@ function renderCalendar() {
     $("#monthInput").classList.add("hidden");
 
     const months = Array.from({ length: 12 }, (_, i) => state.months.get(`${y}-${pad(i + 1)}`));
-    const maxAbs = Math.max(0, ...months.filter(Boolean).map((r) => Math.abs(metricOf(r) || 0)));
+    const maxAbs = Math.max(0, ...months.filter((r) => r && !r.pending_days).map((r) => Math.abs(metricOf(r) || 0)));
     cal.innerHTML = `<div class="year-grid">${months.map((r, i) => r
-      ? `<div class="cell has" data-month="${i}" style="${cellStyle(metricOf(r), maxAbs)}"><span class="d">${i + 1}月</span><span class="v ${cls(metricOf(r))}">${cellValue(r)}</span></div>`
+      ? `<div class="cell has${r.pending_days ? " pending" : ""}" data-month="${i}" style="${r.pending_days ? "" : cellStyle(metricOf(r), maxAbs)}"><span class="d">${i + 1}月</span><span class="v ${tone(metricOf(r), r.pending_days)}">${cellValue(r)}</span>${r.pending_days ? `<span class="p">待核对</span>` : ""}</div>`
       : `<div class="cell" data-month="${i}"><span class="d">${i + 1}月</span></div>`).join("")}</div>`;
     renderTotal(state.years.get(String(y)), "全年");
   }
@@ -249,7 +299,7 @@ function renderCalendar() {
 
 function renderTotal(p, label) {
   $("#periodTotal").innerHTML = p
-    ? `<span>${label}盈亏 <b class="${cls(p.pnl)}">${fmtFull(p.pnl)}</b></span><span>收益率 <b class="${cls(p.ret)}">${fmtPct(p.ret)}</b></span>`
+    ? `<span>${label}盈亏 <b class="${tone(p.pnl, p.pending_days)}">${fmtFull(p.pnl)}</b></span>${p.pending_days ? `<span class="tag-pending">含 ${p.pending_days} 天待核对</span>` : ""}<span>收益率 <b class="${tone(p.ret, p.pending_days)}">${fmtPct(p.ret)}</b></span>`
     : `<span class="label">${label}暂无数据</span>`;
 }
 
@@ -260,12 +310,13 @@ function renderDayDetail() {
   const accts = Object.entries(r.accounts);
   box.innerHTML = `
     <h3>${state.selected}</h3>
-    <div class="row"><span>当日盈亏</span><b class="${cls(r.pnl)}">${fmtFull(r.pnl)}</b></div>
-    <div class="row"><span>当日收益率</span><b class="${cls(r.ret)}">${fmtPct(r.ret)}</b></div>
+    ${r.pending ? `<div class="tag-pending">待核对：净值和出入金可能对不上，盈亏不一定准</div>` : ""}
+    <div class="row"><span>当日盈亏</span><b class="${tone(r.pnl, r.pending)}">${fmtFull(r.pnl)}</b></div>
+    <div class="row"><span>当日收益率</span><b class="${tone(r.ret, r.pending)}">${fmtPct(r.ret)}</b></div>
     <div class="row"><span>总资产</span><b>${fmtFull(r.nav, false)}</b></div>
     ${r.flow ? `<div class="row"><span>当日净入金（已剔除）</span><b>${fmtFull(r.flow)}</b></div>` : ""}
     ${accts.length > 1 ? accts.map(([id, a]) => `
-      <div class="row"><span>${accountName(id)}</span><span><b class="${cls(a.pnl)}">${fmtFull(a.pnl)}</b> <small class="${cls(a.ret)}">${fmtPct(a.ret)}</small></span></div>`).join("") : ""}`;
+      <div class="row"><span>${accountName(id)}</span><span>${a.pending ? `<small class="tag-pending">待核对</small> ` : ""}<b class="${tone(a.pnl, a.pending)}">${fmtFull(a.pnl)}</b> <small class="${tone(a.ret, a.pending)}">${fmtPct(a.ret)}</small></span></div>`).join("") : ""}`;
   box.classList.remove("hidden");
 }
 
@@ -275,7 +326,16 @@ function bind() {
     const b = e.target.closest("button"); if (!b) return;
     state.account = b.dataset.acct; store.set("account", state.account);
     document.querySelectorAll("#accountChips button").forEach((x) => x.classList.toggle("active", x === b));
+    renderIssues();
     await loadData(); renderCalendar(); renderView();
+  });
+  $("#issues").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-issue]"); if (!b) return;
+    b.disabled = true;
+    try {
+      await api(`/api/issues/${b.dataset.issue}/dismiss`, { method: "POST" });
+      await loadMeta(); await loadData(); renderCalendar(); renderView();
+    } catch (err) { b.disabled = false; alert(err.message); }
   });
   $("#rangeChips").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;

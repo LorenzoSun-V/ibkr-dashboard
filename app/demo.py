@@ -35,7 +35,7 @@ def _statement(rng: random.Random, acct: str, start_nav: float, deposits: dict[d
         d += timedelta(days=1)
     return (f'<FlexStatement accountId="{acct}" period="Custom">'
             f'<EquitySummaryInBase>{"".join(navs)}</EquitySummaryInBase>'
-            f'<CashTransactions>{"".join(cash)}</CashTransactions>'
+            f'<CashTransactions>{"".join(cash)}</CashTransactions><Transfers />'
             f'{_trades(rng, acct, end, 40 if start_nav > 500_000 else 15)}</FlexStatement>')
 
 

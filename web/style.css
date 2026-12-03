@@ -10,6 +10,8 @@
   --up-bg: 47, 191, 143;
   --down-bg: 240, 97, 58;
   --accent: #e8edf2;
+  --warn: #e5a93c;
+  --warn-bg: 229, 169, 60;
   --link: #5b8def;
   --radius: 14px;
 }
@@ -24,6 +26,7 @@
     --up: #14a36f;
     --down: #e2471f;
     --accent: #17202a;
+    --warn: #9a6200;
     --link: #2f6fe0;
   }
 }
@@ -63,6 +66,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .banner { background: rgba(var(--down-bg), .15); color: var(--text); border-radius: 10px; padding: 10px 12px; margin: 8px 0; font-size: 13px; }
+
+.issues { background: rgba(var(--warn-bg), .14); border-radius: 10px; padding: 4px 12px; margin: 8px 0; font-size: 13px; }
+.issue { padding: 8px 0; }
+.issue + .issue { border-top: 1px solid var(--line); }
+.issue b { font-weight: 600; }
+.issue p { margin: 2px 0 0; color: var(--muted); }
+.issue .btn { margin-top: 6px; padding: 3px 12px; font-size: 13px; }
+.tag-pending { color: var(--warn); font-size: 12px; }
+span.tag-pending, small.tag-pending { display: inline-block; white-space: nowrap; }
+.period-total .tag-pending { flex-basis: 100%; order: 1; }
 
 .chips { display: flex; gap: 8px; margin: 10px 0; }
 .chips.scroll { overflow-x: auto; scrollbar-width: none; }
@@ -118,6 +131,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .cell .v { font-size: 11px; white-space: nowrap; letter-spacing: -.2px; }
 .cell.has { cursor: pointer; }
 .cell.today .d { text-decoration: underline; text-underline-offset: 3px; }
+.cell.pending { border: 1px dashed var(--warn); }
+.cell .p { font-size: 10px; line-height: 1; color: var(--warn); }
 .cell.sel { border-color: var(--accent); }
 .cell.empty { visibility: hidden; }
 
@@ -126,13 +141,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .year-grid .cell .d { font-size: 15px; }
 .year-grid .cell .v { font-size: 13px; }
 
-.period-total { display: flex; justify-content: space-between; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; font-size: 14px; }
+.period-total { display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: space-between; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; font-size: 14px; }
 .period-total b { font-weight: 600; }
 
 .day-detail { background: var(--card-2); border-radius: 10px; padding: 12px; margin-top: 12px; font-size: 14px; }
 .day-detail h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
 .day-detail .row { display: flex; justify-content: space-between; padding: 4px 0; gap: 8px; }
-.day-detail .row span:first-child { color: var(--muted); }
+.day-detail .row > span:first-child { color: var(--muted); }
+.day-detail .row > :last-child { text-align: right; }
 
 .foot { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; margin-top: 8px; gap: 8px; flex-wrap: wrap; }
 .foot label { display: flex; gap: 4px; align-items: center; }

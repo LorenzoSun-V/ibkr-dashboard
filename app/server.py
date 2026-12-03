@@ -12,7 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import calc, db, keys, ledger, trades
+from . import calc, db, issues, keys, ledger, trades
 from .config import ROOT, settings
 from .fetch import run_fetch
 
@@ -84,9 +84,10 @@ async def no_cache(request, call_next):
 def _load(accounts_param: str | None):
     with db.connect() as conn:
         accounts, nav, flows, fx_rows = db.load_all(conn)
+        unreliable = issues.pending_ranges(conn)
     selected = [a for a in (accounts_param or "").split(",") if a] or None
     fx = calc.FxConverter(fx_rows, settings.display_currency)
-    rows = calc.combined_daily(accounts, nav, flows, fx, selected)
+    rows = calc.combined_daily(accounts, nav, flows, fx, selected, unreliable)
     return rows, fx
 
 
@@ -104,6 +105,7 @@ def meta():
         ]
         rng = conn.execute("SELECT MIN(date) lo, MAX(date) hi FROM nav").fetchone()
         last = conn.execute("SELECT * FROM fetch_log ORDER BY id DESC LIMIT 1").fetchone()
+        open_issues = issues.load_open(conn)
         trade_count = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
     return {
         "display_currency": settings.display_currency,
@@ -115,7 +117,17 @@ def meta():
         "configured": bool(settings.token and settings.query_ids),
         "demo": settings.demo_mode,
         "has_trades": trade_count > 0,
+        "issues": open_issues,
     }
+
+
+@app.post("/api/issues/{issue_id}/dismiss")
+def dismiss_issue(issue_id: int):
+    """把一条「没导入 / 可能重复」标为已核对。没更新的那类要等数据补齐，不能手动关掉。"""
+    with db.connect() as conn:
+        if not issues.dismiss(conn, issue_id):
+            raise HTTPException(404, "没有这条提示，或它不能手动关闭")
+    return {"ok": True}
 
 
 @app.get("/api/daily")
