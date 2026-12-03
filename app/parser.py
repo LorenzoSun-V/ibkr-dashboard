@@ -252,8 +252,7 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
                 bad += 1
                 continue
             good += 1
-            if flow[1] or flow[4]:  # 带 ID 的 0 也留着：可能是把原来那笔更正为 0
-                acct.flows.append(flow)
+            acct.flows.append(flow)  # 金额为 0 的也留着：可能是把原来那笔更正为 0
         check("transfer", "Transfers", "Transfers", good, bad, " Select All 字段")
 
         good = bad = 0

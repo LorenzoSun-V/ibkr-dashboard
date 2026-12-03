@@ -140,12 +140,18 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
 
     有 transactionID 的按 ID 替换，不管旧的那笔在哪天，所以更正金额或日期不会变成两笔。
     区间外的行如果没有 ID，或库里还有没 ID 的旧记录可能就是它的更正前版本，就不追加，免得重复入账。
-    区间内的行以报表为准，一定导入；第一次出现、又排除不了是区间外某笔旧记录的更正时，计入可能重复。"""
-    flows = [f for f in st.flows if f[2] == kind]
+    区间内的行以报表为准，一定导入；第一次出现、又排除不了是区间外某笔旧记录的更正时，计入可能重复。
+    金额为 0 的也一样处理并存下来：它可能是在撤销某笔旧记录，存下来才知道提醒过了。"""
+    # 有 ID 的先处理，没有 ID 的再去认剩下的旧记录，结果就和 XML 里的顺序无关
+    flows = sorted((f for f in st.flows if f[2] == kind), key=lambda f: not f[4])
+    ids = {f[4] for f in flows if f[4]}
     before = conn.execute("SELECT date, amount, description, transaction_id FROM flows WHERE account_id = ? AND kind = ?",
                           (st.account_id, kind)).fetchall()
     known = {r["transaction_id"] for r in before if r["transaction_id"]}
-    seen = Counter((r["date"], r["amount"], r["description"]) for r in before)
+    # 有 ID 的旧记录只按 ID 认；内容相同只能说明没有 ID 的那些（或这次报表没给 ID 的）是同一笔
+    seen = Counter((r["date"], r["amount"], r["description"]) for r in before if not r["transaction_id"])
+    seen_by_id = Counter((r["date"], r["amount"], r["description"]) for r in before
+                         if r["transaction_id"] and r["transaction_id"] not in ids)
 
     clear("flows", "date", [f[0].isoformat() for f in flows], " AND kind = ?", (kind,))
     conn.executemany("DELETE FROM flows WHERE account_id = ? AND kind = ? AND transaction_id = ?",
@@ -159,9 +165,13 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
     for d, amt, _, desc, tid in flows:
         key = (d.isoformat(), amt, desc)
         if inside(d):
-            if seen[key]:
+            if tid in known:
+                pass
+            elif seen[key]:
                 seen[key] -= 1  # 上次导入时就有
-            elif amt and tid not in known and (has_old if tid else outside):
+            elif not tid and seen_by_id[key]:
+                seen_by_id[key] -= 1
+            elif has_old if tid else outside:
                 doubtful += 1
         elif tid not in known:
             if old[key]:  # 和没有 ID 的旧记录完全相同，就是同一笔：补上 ID
@@ -174,9 +184,8 @@ def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, insid
             if not tid or has_old:
                 skipped += 1
                 continue
-        if amt:
-            conn.execute("INSERT INTO flows (account_id, date, amount, kind, description, transaction_id) "
-                         "VALUES (?, ?, ?, ?, ?, ?)", (st.account_id, key[0], amt, kind, desc, tid or None))
+        conn.execute("INSERT INTO flows (account_id, date, amount, kind, description, transaction_id) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", (st.account_id, key[0], amt, kind, desc, tid or None))
     return skipped, doubtful
 
 
@@ -233,7 +242,7 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         warn_skipped(label, skipped)
         if doubtful:
             st.warnings.append(f"{label} 新导入的 {doubtful} 条记录可能是报表区间外某笔旧记录的更正，"
-                               "缺少交易 ID 无法确认，请核对有没有重复入账")
+                               "缺少交易 ID 无法确认，请核对那笔旧记录有没有重复入账、该不该撤掉")
     if st.trades is not None:
         clear("trades", "trade_date", [t["trade_date"] for t in st.trades])
         # 没有 ID 的成交用内容拼出标识，更正后标识会变：区间外的只更新认得出的，不追加

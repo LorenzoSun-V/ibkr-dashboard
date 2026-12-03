@@ -329,7 +329,7 @@ def _flow_stmt(kind, rows, first_day="05"):
     ([("04", 500, "a")], [("04", 700, "a")], [("04", 700)], False),
     ([("04", 500, "a"), ("04", 30, "b")], [("04", 700, "a")], [("04", 30), ("04", 700)], False),
     ([("04", 500, "a")], [("03", 500, "a")], [("03", 500)], False),
-    ([("04", 500, "a")], [("04", 0, "a")], [], False),
+    ([("04", 500, "a")], [("04", 0, "a")], [("04", 0)], False),
     # 日期从区间外改到区间内
     ([("04", 500, "a")], [("05", 500, "a")], [("05", 500)], False),
     # 区间外、ID 是新的：确实是另一笔
@@ -461,3 +461,55 @@ def test_backfill_gives_identical_flows_their_own_ids(tmp_path, monkeypatch):
     both = _raw_xml([("04", 500, "a"), ("04", 500, "b")])
     flows, _ = _upgrade(tmp_path, monkeypatch, [("04", 500)] * 2, [both])(_raw_xml([], "20260805", "20260806"))
     assert flows == [("2026-08-04", 500.0, "a"), ("2026-08-04", 500.0, "b")]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_known_id_does_not_silence_the_warning_for_another_flow(tmp_path, monkeypatch, order):
+    """同日同金额的两笔，一笔以前导入过、一笔是新的：不管 XML 里谁在前，都要提醒。"""
+    from app import db
+
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500)], [])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO flows VALUES ('U1', '2026-08-05', 700, 'cash', '', 'a')")
+    xml = _raw_xml([("05", 700, "a"), ("05", 700, "b")][::order], "20260805", "20260806")
+    flows, logs = run(xml)
+    assert flows == [("2026-08-04", 500.0, None), ("2026-08-05", 700.0, "a"), ("2026-08-05", 700.0, "b")]
+    assert "新导入的 1 条" in logs
+    assert "重复入账" not in run(xml)[1]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_flows_with_and_without_id_match_old_rows_in_any_order(tmp_path, monkeypatch, order):
+    from app import db
+
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500), ("05", 700)], [])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO flows VALUES ('U1', '2026-08-05', 700, 'cash', '', 'a')")
+    # 没有 ID 的那条就是旧的 a，带 ID 的 b 就是没有 ID 的旧记录
+    _, logs = run(_raw_xml([("05", 700, "b"), ("05", 700, "")][::order], "20260805", "20260806"))
+    assert "重复入账" not in logs
+
+
+def _transfer_xml(amount, tid):
+    return (f'<FlexQueryResponse><FlexStatements count="1"><FlexStatement accountId="U1" fromDate="20260805" '
+            f'toDate="20260806"><Transfers><Transfer assetCategory="CASH" fxRateToBase="1" direction="IN" '
+            f'cashTransfer="{amount}" reportDate="20260805" transactionID="{tid}" /></Transfers>'
+            f'</FlexStatement></FlexStatements></FlexQueryResponse>')
+
+
+@pytest.mark.parametrize("kind, xml", [
+    ("cash", _raw_xml([("05", 0, "a")], "20260805", "20260806")),
+    ("cash", _raw_xml([("05", 0, "")], "20260805", "20260806")),
+    ("transfer", _transfer_xml(0, "a")),
+    ("transfer", _transfer_xml(0, "")),
+])
+def test_a_correction_to_zero_also_warns_once(tmp_path, monkeypatch, kind, xml):
+    from app import db
+
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500)], [])
+    with db.connect() as conn:
+        conn.execute("UPDATE flows SET kind = ?", (kind,))
+    flows, logs = run(xml)
+    assert [f[:2] for f in flows] == [("2026-08-04", 500.0), ("2026-08-05", 0.0)]
+    assert "该不该撤掉" in logs
+    assert "该不该撤掉" not in run(xml)[1]
