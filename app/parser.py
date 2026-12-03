@@ -49,7 +49,8 @@ def _time(raw: str | None) -> str:
 
 
 def _exec_date(row: ET.Element, trade_date: date) -> date:
-    """实际成交日期。夜盘成交会记入下一个交易日，所以 dateTime 的日期可能和 tradeDate 不同。"""
+    """实际成交日期。夜盘成交会记入下一个交易日，所以 dateTime 的日期可能和 tradeDate 不同。
+    缺成交时间的报表不会用来更新成交（见 _trade_readable），这里退回交易日只是兜底。"""
     try:
         return parse_date(row.get("dateTime")) or trade_date
     except ValueError:
@@ -64,10 +65,12 @@ def _parse_trade(row: ET.Element) -> dict | None:
     side = (row.get("buySell") or ("BUY" if qty > 0 else "SELL")).upper()
     expiry = parse_date(row.get("expiry"))
     trade_id = row.get("transactionID") or row.get("tradeID") or row.get("ibExecID")
-    if not trade_id:
+    has_id = bool(trade_id)
+    if not has_id:
         trade_id = f"{row.get('conid')}-{row.get('dateTime')}-{qty}-{row.get('tradePrice')}"
     return {
         "trade_id": trade_id,
+        "has_id": has_id,
         "order_id": row.get("ibOrderID") or row.get("orderID") or trade_id,
         "trade_date": d.isoformat(),
         "exec_date": _exec_date(row, d).isoformat(),
@@ -111,15 +114,77 @@ class AccountStatement:
     period: str | None = None
     sections: list[str] = field(default_factory=list)
     nav: dict[date, float] = field(default_factory=dict)
-    # (date, amount_in_base, kind, description)
-    flows: list[tuple[date, float, str, str]] = field(default_factory=list)
+    # (date, amount_in_base, kind, description, transaction_id)；没有 ID 时为空字符串
+    flows: list[tuple[date, float, str, str, str]] = field(default_factory=list)
     # (date, from_ccy, to_ccy, rate)
     fx: list[tuple[date, str, str, float]] = field(default_factory=list)
     # IBKR Change in NAV 汇总里的外部资金流（入金+内部划转+转仓），用于对账；未勾选该 section 时为 None
     expected_flow: float | None = None
     warnings: list[str] = field(default_factory=list)
-    # 逐笔成交；None 表示该 Query 没有勾选 Trades section（此时不应覆盖已有成交数据）
+    # 这份报表能完整给出哪几类数据（"nav" / "cash" / "transfer" / "trades"），只有这几类会覆盖已有数据。
+    # 勾选了 section 但期间内没有记录（空标签）也算完整，NAV 除外；没勾选，或有任何一条明细读不全的不算
+    complete: set[str] = field(default_factory=set)
+    # 逐笔成交；None 表示没有勾选 Trades section，或明细读不全（此时不应覆盖已有成交数据）
     trades: list[dict] | None = None
+
+
+def _blank(raw: str | None) -> bool:
+    return raw in (None, "", "--")
+
+
+def _fx(row: ET.Element, base: str | None) -> float | None:
+    """折算到基础货币的汇率；外币记录没有汇率时返回 None，不能当成 1 来算。"""
+    if not _blank(row.get("fxRateToBase")):
+        return _num(row.get("fxRateToBase")) or None
+    return 1.0 if base and row.get("currency") == base else None
+
+
+def _cash_flow(row: ET.Element, base: str | None) -> tuple | None:
+    """一条银行出入金；字段不全返回 None。"""
+    d = parse_date(row.get("reportDate") or row.get("settleDate") or row.get("dateTime"))
+    fx = _fx(row, base)
+    if d is None or fx is None or _blank(row.get("amount")):
+        return None
+    return d, _num(row.get("amount")) * fx, "cash", row.get("description") or "", row.get("transactionID") or ""
+
+
+def _transfer_flow(row: ET.Element, base: str | None) -> tuple | None:
+    """一条划转/转仓；字段不全返回 None。"""
+    d = parse_date(row.get("reportDate") or row.get("date") or row.get("dateTime"))
+    category = (row.get("assetCategory") or "").upper()
+    if d is None or not category:
+        return None
+    fx = _fx(row, base)
+    if category == "CASH":
+        # 账户间现金划转：不在 CashTransactions 的 Deposits/Withdrawals 里，需要单独计入
+        raw, rate = row.get("cashTransfer"), fx
+    elif not _blank(row.get("positionAmountInBase")) and _num(row.get("positionAmountInBase")):
+        raw, rate = row.get("positionAmountInBase"), 1.0
+    else:
+        raw, rate = row.get("positionAmount"), fx
+        if _blank(raw):
+            raw = row.get("positionAmountInBase")  # 明确写了 0 的持仓，金额就是 0
+    if _blank(raw) or (_num(raw) and rate is None):
+        return None
+    value = _num(raw) * (rate or 1.0)
+    direction = (row.get("direction") or "").upper()
+    if direction in ("IN", "OUT"):
+        value = abs(value) if direction == "IN" else -abs(value)
+    desc = f"{row.get('type', '')} {row.get('symbol', '')} {direction}".strip()
+    return d, value, "transfer", desc, row.get("transactionID") or ""
+
+
+def _trade_readable(row: ET.Element) -> bool:
+    try:
+        # 没有实际成交时间，就分不出夜盘成交是哪天的，不能拿来覆盖已有记录
+        if parse_date(row.get("dateTime")) is None or not _time(row.get("dateTime")):
+            return False
+    except ValueError:
+        return False
+    return (any(not _blank(row.get(k)) for k in ("tradeDate", "dateTime", "reportDate"))
+            and any(not _blank(row.get(k)) for k in ("conid", "symbol"))
+            and not _blank(row.get("quantity")) and not _blank(row.get("tradePrice"))
+            and row.get("proceeds") is not None and row.get("fifoPnlRealized") is not None)
 
 
 def parse_flex_xml(text: str) -> list[AccountStatement]:
@@ -138,59 +203,75 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             sections=[child.tag for child in st],
         )
 
+        def check(kind: str, tag: str, label: str, readable: int, unreadable: int, hint: str) -> None:
+            """有一条明细读不全，或有记录却没有明细，就不覆盖这一类的已有数据。"""
+            section = st.find(tag)
+            if section is None:
+                return
+            if unreadable or (len(section) and not readable):
+                what = f"有 {unreadable} 条明细读不全" if unreadable else "有记录但没有明细"
+                acct.warnings.append(f"{label} {what}，这一类这次没有更新，已有数据保持不变。请在该 section 中{hint}")
+            else:
+                acct.complete.add(kind)
+
+        bad = 0
         for row in st.iter("EquitySummaryByReportDateInBase"):
+            acct.base_currency = acct.base_currency or row.get("currency")
             d = parse_date(row.get("reportDate"))
-            if d is None or row.get("total") is None:
+            if d is None or _blank(row.get("total")):
+                bad += 1
                 continue
             acct.nav[d] = _num(row.get("total"))
-            acct.base_currency = acct.base_currency or row.get("currency")
+        if acct.nav or bad:
+            check("nav", "EquitySummaryInBase", "Net Asset Value (NAV) in Base", len(acct.nav), bad, " Select All 字段")
 
+        good = bad = 0
         for row in st.iter("CashTransaction"):
             if not _is_detail(row):
                 continue
-            if "deposit" not in (row.get("type") or "").lower():
+            kind = row.get("type")
+            if not _blank(kind) and "deposit" not in kind.lower():
+                good += 1  # 股息、利息等，不是出入金
                 continue
-            d = parse_date(row.get("reportDate") or row.get("settleDate") or row.get("dateTime"))
-            fx = _num(row.get("fxRateToBase")) or 1.0
-            acct.flows.append((d, _num(row.get("amount")) * fx, "cash", row.get("description") or ""))
-
-        blank_transfers = 0
-        for row in st.iter("Transfer"):
-            if not _is_detail(row):
+            flow = None if _blank(kind) else _cash_flow(row, acct.base_currency)
+            if flow is None:
+                bad += 1
                 continue
-            if row.get("direction") is None and row.get("positionAmount") is None and row.get("cashTransfer") is None:
-                blank_transfers += 1
-                continue
-            fx = _num(row.get("fxRateToBase")) or 1.0
-            if (row.get("assetCategory") or "").upper() == "CASH":
-                # 账户间现金划转：不在 CashTransactions 的 Deposits/Withdrawals 里，需要单独计入
-                value = _num(row.get("cashTransfer")) * fx
-            else:
-                value = _num(row.get("positionAmountInBase")) or _num(row.get("positionAmount")) * fx
-            if not value:
-                continue
-            direction = (row.get("direction") or "").upper()
-            if direction in ("IN", "OUT"):
-                value = abs(value) if direction == "IN" else -abs(value)
-            d = parse_date(row.get("reportDate") or row.get("date") or row.get("dateTime"))
-            desc = f"{row.get('type', '')} {row.get('symbol', '')} {direction}".strip()
-            acct.flows.append((d, value, "transfer", desc))
-        if blank_transfers:
-            acct.warnings.append(f"Transfers 有 {blank_transfers} 条记录但没有字段，请在该 section 中 Select All 字段")
+            good += 1
+            acct.flows.append(flow)
+        check("cash", "CashTransactions", "Cash Transactions", good, bad, "勾选 Detail 并 Select All 字段")
         if "CashTransactions" not in acct.sections:
             acct.warnings.append("未包含 Cash Transactions section，银行出入金无法剔除")
 
-        if "Trades" in acct.sections:
-            acct.trades = []
-            for row in st.iter("Trade"):
-                # 同时勾选了 Order / Closed Lots / Symbol Summary 等选项时，只取逐笔成交
-                if (row.get("levelOfDetail") or "EXECUTION").upper() != "EXECUTION":
-                    continue
-                t = _parse_trade(row)
-                if t:
-                    acct.trades.append(t)
-            if acct.trades is not None and st.find("Trades/Trade") is not None and not acct.trades:
-                acct.warnings.append("Trades 中没有逐笔成交（Execution），请在 Trades 选项中勾选 Execution 并 Select All 字段")
+        good = bad = 0
+        for row in st.iter("Transfer"):
+            if not _is_detail(row):
+                continue
+            flow = _transfer_flow(row, acct.base_currency)
+            if flow is None:
+                bad += 1
+                continue
+            good += 1
+            acct.flows.append(flow)  # 金额为 0 的也留着：可能是把原来那笔更正为 0
+        check("transfer", "Transfers", "Transfers", good, bad, " Select All 字段")
+
+        good = bad = 0
+        trades = []
+        for row in st.iter("Trade"):
+            # 同时勾选了 Order / Closed Lots / Symbol Summary 等选项时，只取逐笔成交
+            if (row.get("levelOfDetail") or "EXECUTION").upper() != "EXECUTION":
+                continue
+            if not _trade_readable(row):
+                bad += 1
+                continue
+            good += 1
+            t = _parse_trade(row)
+            if t:
+                trades.append(t)
+        check("trades", "Trades", "Trades", good, bad, "勾选 Execution 并 Select All 字段"
+              "（成交时间 Date/Time 也要有，日期和时间之间用分号等分隔符）")
+        if "trades" in acct.complete:
+            acct.trades = trades
 
         for row in st.iter("ChangeInNAV"):
             acct.expected_flow = sum(_num(row.get(k)) for k in (
@@ -201,9 +282,5 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             if d and row.get("fromCurrency") and row.get("toCurrency"):
                 acct.fx.append((d, row.get("fromCurrency"), row.get("toCurrency"), _num(row.get("rate"))))
 
-        if acct.nav:
-            dates = sorted(acct.nav)
-            acct.from_date = acct.from_date or dates[0]
-            acct.to_date = acct.to_date or dates[-1]
         result.append(acct)
     return result
