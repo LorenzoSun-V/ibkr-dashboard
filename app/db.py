@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS flows (
     date        TEXT NOT NULL,
     amount      REAL NOT NULL,
     kind        TEXT NOT NULL,
-    description TEXT
+    description TEXT,
+    transaction_id TEXT  -- IBKR 的 transactionID，更正同一笔时按它替换；旧版导入的或报表没给的为空
 );
 CREATE INDEX IF NOT EXISTS idx_flows ON flows (account_id, date);
 CREATE TABLE IF NOT EXISTS fx (
@@ -84,14 +85,52 @@ TRADE_COLUMNS = (
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """给旧数据库补上后来新增的列。旧记录的 exec_date 为空，重新拉取或导入后填上。"""
-    if any(r["name"] == "exec_date" for r in conn.execute("PRAGMA table_info(trades)")):
-        return
-    try:
-        conn.execute("ALTER TABLE trades ADD COLUMN exec_date TEXT")
-    except sqlite3.OperationalError as e:
-        if "duplicate column" not in str(e):  # 另一个线程或进程刚好先加上了
-            raise
+    """给旧数据库补上后来新增的列。旧记录的这些列为空，重新拉取或导入后填上。"""
+    for table, column in (("trades", "exec_date"), ("flows", "transaction_id")):
+        if any(r["name"] == column for r in conn.execute(f"PRAGMA table_info({table})")):
+            continue
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):  # 另一个线程或进程刚好先加上了
+                raise
+
+
+def _save_flows(conn: sqlite3.Connection, st: AccountStatement, kind: str, inside) -> int:
+    """写入一类资金流（区间内的旧数据已经清掉），返回跳过的条数。
+
+    有 transactionID 的按 ID 替换，不管旧的那笔在哪天，所以更正金额或日期不会变成两笔。
+    区间外的行如果没有 ID，或库里还有没 ID 的旧记录可能就是它的更正前版本，就不追加，免得重复入账。"""
+    flows = [f for f in st.flows if f[2] == kind]
+    ids = {f[4] for f in flows if f[4]}
+    known = {i for i in ids if conn.execute(
+        "SELECT 1 FROM flows WHERE account_id = ? AND kind = ? AND transaction_id = ?",
+        (st.account_id, kind, i)).fetchone()}
+    conn.executemany("DELETE FROM flows WHERE account_id = ? AND kind = ? AND transaction_id = ?",
+                     [(st.account_id, kind, i) for i in ids])
+    # 区间内的旧记录已经清掉，剩下没有 ID 的都在区间外
+    old = Counter((r["date"], r["amount"], r["description"]) for r in conn.execute(
+        "SELECT date, amount, description FROM flows WHERE account_id = ? AND kind = ? "
+        "AND COALESCE(transaction_id, '') = ''", (st.account_id, kind)))
+    has_old = bool(old)
+    skipped = 0
+    for d, amt, _, desc, tid in flows:
+        key = (d.isoformat(), amt, desc)
+        if not inside(d) and tid not in known:
+            if old[key]:  # 和没有 ID 的旧记录完全相同，就是同一笔：补上 ID
+                old[key] -= 1
+                if tid:
+                    conn.execute("UPDATE flows SET transaction_id = ? WHERE rowid = (SELECT rowid FROM flows WHERE "
+                                 "account_id = ? AND kind = ? AND date = ? AND amount = ? AND description = ? "
+                                 "AND COALESCE(transaction_id, '') = '' LIMIT 1)", (tid, st.account_id, kind, *key))
+                continue
+            if not tid or has_old:
+                skipped += 1
+                continue
+        if amt:
+            conn.execute("INSERT INTO flows (account_id, date, amount, kind, description, transaction_id) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (st.account_id, key[0], amt, kind, desc, tid or None))
+    return skipped
 
 
 @contextmanager
@@ -130,25 +169,30 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         conn.execute(f"DELETE FROM {table} WHERE account_id = ? AND {column} BETWEEN ? AND ?{extra}",
                      (st.account_id, lo, hi, *args))
 
-    # 区间外的行：净值和成交有主键，同一天 / 同一笔直接替换；资金流没有，只补上还没有的
+    def inside(d: date) -> bool:
+        return (st.from_date is None or d >= st.from_date) and (st.to_date is None or d <= st.to_date)
+
+    def warn_skipped(label: str, n: int) -> None:
+        if n:
+            st.warnings.append(f"{label} 有 {n} 条记录在报表区间之外，又无法确认是不是已有记录的更正，没有导入")
+
     if "nav" in st.complete:
         clear("nav", "date", [d.isoformat() for d in st.nav])
         conn.executemany("INSERT OR REPLACE INTO nav (account_id, date, nav) VALUES (?, ?, ?)",
                          [(st.account_id, d.isoformat(), v) for d, v in st.nav.items()])
     for kind in sorted(st.complete & {"cash", "transfer"}):
-        rows = Counter((st.account_id, d.isoformat(), amt, k, desc) for d, amt, k, desc in st.flows if k == kind)
-        clear("flows", "date", [r[1] for r in rows], " AND kind = ?", (kind,))
-        for row, n in rows.items():
-            have = conn.execute("SELECT COUNT(*) FROM flows WHERE account_id = ? AND date = ? AND amount = ? "
-                                "AND kind = ? AND description = ?", row).fetchone()[0]
-            conn.executemany("INSERT INTO flows (account_id, date, amount, kind, description) VALUES (?, ?, ?, ?, ?)",
-                             [row] * (n - have))
+        clear("flows", "date", [f[0].isoformat() for f in st.flows if f[2] == kind], " AND kind = ?", (kind,))
+        warn_skipped("Cash Transactions" if kind == "cash" else "Transfers", _save_flows(conn, st, kind, inside))
     if st.trades is not None:
         clear("trades", "trade_date", [t["trade_date"] for t in st.trades])
+        # 没有 ID 的成交用内容拼出标识，更正后标识会变：区间外的只更新认得出的，不追加
+        rows = [t for t in st.trades if t["has_id"] or inside(date.fromisoformat(t["trade_date"])) or conn.execute(
+            "SELECT 1 FROM trades WHERE account_id = ? AND trade_id = ?", (st.account_id, t["trade_id"])).fetchone()]
+        warn_skipped("Trades", len(st.trades) - len(rows))
         cols = TRADE_COLUMNS
         conn.executemany(
             f"INSERT OR REPLACE INTO trades (account_id, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})",
-            [(st.account_id, *(t[c] for c in cols)) for t in st.trades],
+            [(st.account_id, *(t[c] for c in cols)) for t in rows],
         )
     conn.executemany(
         "INSERT OR REPLACE INTO fx (date, from_ccy, to_ccy, rate) VALUES (?, ?, ?, ?)",

@@ -22,7 +22,7 @@ XML = """<FlexQueryResponse><FlexStatements count="1">
 
 def test_daily_pnl_excludes_deposits():
     (st,) = parse_flex_xml(XML)
-    assert st.flows == [(date(2026, 8, 5), 500.0, "cash", "")]
+    assert st.flows == [(date(2026, 8, 5), 500.0, "cash", "", "")]
     rows = calc.account_daily(st.nav, [(d, a) for d, a, *_ in st.flows])
     assert [r["pnl"] for r in rows] == [100.0, 50.0]
     # 8/05：入金 500 视为开盘前到账，分母 = 1100 + 500
@@ -262,8 +262,12 @@ GOOD = {"nav": NAV, "cash": CASH, "transfer": TRANSFERS, "trades": TRADES}
     ("transfer", '<Transfer assetCategory="STK" fxRateToBase="1" direction="IN" reportDate="20260804" />'),
     ("transfer", '<Transfer assetCategory="STK" currency="HKD" direction="IN" positionAmount="9" reportDate="20260804" />'),
     ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" levelOfDetail="EXECUTION" />'),
+    ("trades", '<Trade symbol="B" conid="2" dateTime="20260804;100000" quantity="1" tradePrice="1" proceeds="-1" />'),
     ("trades", '<Trade symbol="B" conid="2" quantity="1" tradePrice="1" proceeds="-1" fifoPnlRealized="0" />'),
-    ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" quantity="1" tradePrice="1" proceeds="-1" />'),
+    ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" quantity="1" tradePrice="1" proceeds="-1" '
+               'fifoPnlRealized="0" />'),
+    ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" dateTime="20260804" quantity="1" tradePrice="1" '
+               'proceeds="-1" fifoPnlRealized="0" />'),
 ])
 @pytest.mark.parametrize("with_readable_row", [False, True])
 def test_one_unreadable_row_keeps_existing_data_of_that_kind(tmp_path, monkeypatch, kind, bad_row, with_readable_row):
@@ -303,3 +307,90 @@ def test_a_row_outside_the_period_does_not_widen_any_deletion(tmp_path, monkeypa
 def test_identical_deposits_on_one_day_are_both_kept(tmp_path, monkeypatch):
     st = _section_stmt(_append(CASH, CASH[len("<CashTransactions>"):-len("</CashTransactions>")]))
     assert _save_both(tmp_path, monkeypatch, st, st)[1] == [("2026-08-04", 500.0)] * 2
+
+
+def _flow_stmt(kind, rows, first_day="05"):
+    """只有一类资金流的报表，rows 为 (日, 金额, transactionID)，区间到 8/06。"""
+    if kind == "cash":
+        body = "".join(f'<CashTransaction type="Deposits/Withdrawals" fxRateToBase="1" amount="{a}" '
+                       f'reportDate="202608{d}" transactionID="{i}" />' for d, a, i in rows)
+        st = _section_stmt(f"<CashTransactions>{body}</CashTransactions>")
+    else:
+        body = "".join(f'<Transfer assetCategory="CASH" fxRateToBase="1" direction="IN" cashTransfer="{a}" '
+                       f'reportDate="202608{d}" transactionID="{i}" />' for d, a, i in rows)
+        st = _section_stmt(f"<Transfers>{body}</Transfers>")
+    st.from_date, st.to_date = date(2026, 8, int(first_day)), date(2026, 8, 6)
+    return st
+
+
+@pytest.mark.parametrize("kind", ["cash", "transfer"])
+@pytest.mark.parametrize("old, new, expected, warned", [
+    # 同一个 ID 在区间外更正：替换，不变成两笔
+    ([("04", 500, "a")], [("04", 700, "a")], [("04", 700)], False),
+    ([("04", 500, "a"), ("04", 30, "b")], [("04", 700, "a")], [("04", 30), ("04", 700)], False),
+    ([("04", 500, "a")], [("03", 500, "a")], [("03", 500)], False),
+    ([("04", 500, "a")], [("04", 0, "a")], [], False),
+    # 日期从区间外改到区间内
+    ([("04", 500, "a")], [("05", 500, "a")], [("05", 500)], False),
+    # 区间外、ID 是新的：确实是另一笔
+    ([("04", 500, "a")], [("04", 500, "b")], [("04", 500), ("04", 500)], False),
+    # 区间外、没有 ID：不追加
+    ([("04", 500, "")], [("04", 700, "")], [("04", 500)], True),
+    ([("04", 500, "a")], [("04", 700, "")], [("04", 500)], True),
+    ([("04", 500, "")], [("04", 500, "")], [("04", 500)], False),
+    # 旧记录没有 ID：分不清是不是同一笔，不追加；完全相同的认得出来
+    ([("04", 500, "")], [("04", 700, "a")], [("04", 500)], True),
+    ([("04", 500, "")], [("04", 500, "a")], [("04", 500)], False),
+    # 区间内照常整段替换，没有 ID 也行
+    ([("05", 500, "")], [("05", 700, "")], [("05", 700)], False),
+])
+def test_corrected_flows_are_not_booked_twice(tmp_path, monkeypatch, kind, old, new, expected, warned):
+    second = _flow_stmt(kind, new)
+    got = _save_both(tmp_path, monkeypatch, _flow_stmt(kind, old, first_day="01"), second)
+    assert got[1 if kind == "cash" else 2] == [(f"2026-08-{d}", float(a)) for d, a in expected]
+    assert any("没有导入" in w for w in second.warnings) == warned
+
+
+def test_matching_old_flow_learns_its_id(tmp_path, monkeypatch):
+    from app import db
+
+    _save_both(tmp_path, monkeypatch, _flow_stmt("cash", [("04", 500, "")], "01"), _flow_stmt("cash", [("04", 500, "a")]))
+    with db.connect() as conn:
+        db.save_statement(conn, _flow_stmt("cash", [("04", 700, "a")]))
+        assert [tuple(r) for r in conn.execute("SELECT amount, transaction_id FROM flows")] == [(700.0, "a")]
+
+
+def test_old_database_gets_flow_transaction_id(tmp_path, monkeypatch):
+    import sqlite3
+
+    from app import db
+
+    st = _flow_stmt("cash", [("05", 500, "a")])
+    _save_both(tmp_path, monkeypatch, st, st)
+    old = sqlite3.connect(tmp_path / "t.db")
+    old.execute("ALTER TABLE flows DROP COLUMN transaction_id")
+    old.commit()
+    old.close()
+    with db.connect() as conn:
+        db.save_statement(conn, st)
+        assert [tuple(r) for r in conn.execute("SELECT amount, transaction_id FROM flows")] == [(500.0, "a")]
+
+
+def test_corrected_trade_without_id_outside_the_period_is_not_added(tmp_path, monkeypatch):
+    no_id = TRADES.replace('transactionID="1" ', "")
+    second = _section_stmt(no_id.replace('tradePrice="1"', 'tradePrice="2"'))
+    second.from_date, second.to_date = date(2026, 8, 5), date(2026, 8, 6)
+    assert len(_save_both(tmp_path, monkeypatch, _section_stmt(no_id), second)[3]) == 1
+    assert any("没有导入" in w for w in second.warnings)
+
+
+def test_trades_without_execution_time_keep_the_overnight_record(tmp_path, monkeypatch):
+    from app import db
+
+    night = TRADES.replace('tradeDate="20260804" dateTime="20260804;100000"', 'tradeDate="20260805" dateTime="20260804;221500"')
+    second = _section_stmt(night.replace(' dateTime="20260804;221500"', ""))
+    _save_both(tmp_path, monkeypatch, _section_stmt(night), second)
+    with db.connect() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT exec_date, time, trade_date FROM trades")] == [
+            ("2026-08-04", "22:15:00", "2026-08-05")]
+    assert any("Date/Time" in w for w in second.warnings)

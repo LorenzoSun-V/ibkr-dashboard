@@ -49,7 +49,8 @@ def _time(raw: str | None) -> str:
 
 
 def _exec_date(row: ET.Element, trade_date: date) -> date:
-    """实际成交日期。夜盘成交会记入下一个交易日，所以 dateTime 的日期可能和 tradeDate 不同。"""
+    """实际成交日期。夜盘成交会记入下一个交易日，所以 dateTime 的日期可能和 tradeDate 不同。
+    缺成交时间的报表不会用来更新成交（见 _trade_readable），这里退回交易日只是兜底。"""
     try:
         return parse_date(row.get("dateTime")) or trade_date
     except ValueError:
@@ -64,10 +65,12 @@ def _parse_trade(row: ET.Element) -> dict | None:
     side = (row.get("buySell") or ("BUY" if qty > 0 else "SELL")).upper()
     expiry = parse_date(row.get("expiry"))
     trade_id = row.get("transactionID") or row.get("tradeID") or row.get("ibExecID")
-    if not trade_id:
+    has_id = bool(trade_id)
+    if not has_id:
         trade_id = f"{row.get('conid')}-{row.get('dateTime')}-{qty}-{row.get('tradePrice')}"
     return {
         "trade_id": trade_id,
+        "has_id": has_id,
         "order_id": row.get("ibOrderID") or row.get("orderID") or trade_id,
         "trade_date": d.isoformat(),
         "exec_date": _exec_date(row, d).isoformat(),
@@ -111,8 +114,8 @@ class AccountStatement:
     period: str | None = None
     sections: list[str] = field(default_factory=list)
     nav: dict[date, float] = field(default_factory=dict)
-    # (date, amount_in_base, kind, description)
-    flows: list[tuple[date, float, str, str]] = field(default_factory=list)
+    # (date, amount_in_base, kind, description, transaction_id)；没有 ID 时为空字符串
+    flows: list[tuple[date, float, str, str, str]] = field(default_factory=list)
     # (date, from_ccy, to_ccy, rate)
     fx: list[tuple[date, str, str, float]] = field(default_factory=list)
     # IBKR Change in NAV 汇总里的外部资金流（入金+内部划转+转仓），用于对账；未勾选该 section 时为 None
@@ -142,7 +145,7 @@ def _cash_flow(row: ET.Element, base: str | None) -> tuple | None:
     fx = _fx(row, base)
     if d is None or fx is None or _blank(row.get("amount")):
         return None
-    return d, _num(row.get("amount")) * fx, "cash", row.get("description") or ""
+    return d, _num(row.get("amount")) * fx, "cash", row.get("description") or "", row.get("transactionID") or ""
 
 
 def _transfer_flow(row: ET.Element, base: str | None) -> tuple | None:
@@ -167,10 +170,17 @@ def _transfer_flow(row: ET.Element, base: str | None) -> tuple | None:
     direction = (row.get("direction") or "").upper()
     if direction in ("IN", "OUT"):
         value = abs(value) if direction == "IN" else -abs(value)
-    return d, value, "transfer", f"{row.get('type', '')} {row.get('symbol', '')} {direction}".strip()
+    desc = f"{row.get('type', '')} {row.get('symbol', '')} {direction}".strip()
+    return d, value, "transfer", desc, row.get("transactionID") or ""
 
 
 def _trade_readable(row: ET.Element) -> bool:
+    try:
+        # 没有实际成交时间，就分不出夜盘成交是哪天的，不能拿来覆盖已有记录
+        if parse_date(row.get("dateTime")) is None or not _time(row.get("dateTime")):
+            return False
+    except ValueError:
+        return False
     return (any(not _blank(row.get(k)) for k in ("tradeDate", "dateTime", "reportDate"))
             and any(not _blank(row.get(k)) for k in ("conid", "symbol"))
             and not _blank(row.get("quantity")) and not _blank(row.get("tradePrice"))
@@ -242,7 +252,7 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
                 bad += 1
                 continue
             good += 1
-            if flow[1]:
+            if flow[1] or flow[4]:  # 带 ID 的 0 也留着：可能是把原来那笔更正为 0
                 acct.flows.append(flow)
         check("transfer", "Transfers", "Transfers", good, bad, " Select All 字段")
 
@@ -259,7 +269,8 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             t = _parse_trade(row)
             if t:
                 trades.append(t)
-        check("trades", "Trades", "Trades", good, bad, "勾选 Execution 并 Select All 字段")
+        check("trades", "Trades", "Trades", good, bad, "勾选 Execution 并 Select All 字段"
+              "（成交时间 Date/Time 也要有，日期和时间之间用分号等分隔符）")
         if "trades" in acct.complete:
             acct.trades = trades
 
