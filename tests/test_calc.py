@@ -394,3 +394,70 @@ def test_trades_without_execution_time_keep_the_overnight_record(tmp_path, monke
         assert [tuple(r) for r in conn.execute("SELECT exec_date, time, trade_date FROM trades")] == [
             ("2026-08-04", "22:15:00", "2026-08-05")]
     assert any("Date/Time" in w for w in second.warnings)
+
+
+def _raw_xml(rows, frm="20260801", to="20260804"):
+    body = "".join(f'<CashTransaction type="Deposits/Withdrawals" fxRateToBase="1" amount="{a}" reportDate="202608{d}" '
+                   f'transactionID="{i}" levelOfDetail="DETAIL" />' for d, a, i in rows)
+    return (f'<FlexQueryResponse><FlexStatements count="1"><FlexStatement accountId="U1" fromDate="{frm}" toDate="{to}">'
+            f'<CashTransactions>{body}</CashTransactions></FlexStatement></FlexStatements></FlexQueryResponse>')
+
+
+def _upgrade(tmp_path, monkeypatch, old, raw):
+    """造一个旧版数据库（流水没有 ID）和 data/raw，返回导入一份新报表的函数。"""
+    from app import db, fetch
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "db_path", tmp_path / "t.db")
+    monkeypatch.setattr(settings, "raw_dir", tmp_path / "raw")
+    settings.raw_dir.mkdir()
+    for i, text in enumerate(raw):
+        (settings.raw_dir / f"{i}.xml").write_text(text, encoding="utf-8")
+    with db.connect() as conn:
+        conn.executemany("INSERT INTO flows (account_id, date, amount, kind, description) VALUES ('U1', ?, ?, 'cash', '')",
+                         [(f"2026-08-{d}", a) for d, a in old])
+
+    def run(text):
+        logs = []
+        fetch.import_xml(text, "t", log=logs.append)
+        with db.connect() as conn:
+            return [tuple(r) for r in conn.execute("SELECT date, amount, transaction_id FROM flows ORDER BY 1, 2, 3")], \
+                "\n".join(logs)
+    return run
+
+
+CORRECTED = _raw_xml([("05", 700, "a")], "20260805", "20260806")
+
+
+def test_upgrade_backfills_ids_so_a_redated_correction_replaces_the_old_row(tmp_path, monkeypatch):
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500)], ["<broken", _raw_xml([("04", 500, "a")])])
+    flows, logs = run(CORRECTED)
+    assert flows == [("2026-08-05", 700.0, "a")]
+    assert "补上了交易 ID" in logs and "重复入账" not in logs
+
+
+def test_upgrade_without_raw_warns_once_about_a_possible_duplicate(tmp_path, monkeypatch):
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500)], [])
+    flows, logs = run(CORRECTED)
+    assert flows == [("2026-08-04", 500.0, None), ("2026-08-05", 700.0, "a")]
+    assert "重复入账" in logs
+    assert "重复入账" not in run(CORRECTED)[1]
+
+
+def test_upgrade_does_not_warn_about_rows_already_imported(tmp_path, monkeypatch):
+    run = _upgrade(tmp_path, monkeypatch, [("04", 500), ("05", 700)], [])
+    flows, logs = run(CORRECTED)
+    assert flows == [("2026-08-04", 500.0, None), ("2026-08-05", 700.0, "a")]
+    assert "重复入账" not in logs
+
+
+def test_backfill_does_not_guess_between_identical_flows(tmp_path, monkeypatch):
+    both = _raw_xml([("04", 500, "a"), ("04", 500, "b")])
+    flows, _ = _upgrade(tmp_path, monkeypatch, [("04", 500)], [both])(_raw_xml([], "20260805", "20260806"))
+    assert flows == [("2026-08-04", 500.0, None)]
+
+
+def test_backfill_gives_identical_flows_their_own_ids(tmp_path, monkeypatch):
+    both = _raw_xml([("04", 500, "a"), ("04", 500, "b")])
+    flows, _ = _upgrade(tmp_path, monkeypatch, [("04", 500)] * 2, [both])(_raw_xml([], "20260805", "20260806"))
+    assert flows == [("2026-08-04", 500.0, "a"), ("2026-08-04", 500.0, "b")]

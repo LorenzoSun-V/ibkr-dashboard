@@ -19,6 +19,8 @@ def import_xml(text: str, source: str, log=print) -> str:
     statements = parse_flex_xml(text)
     records = ledger.parse_records(text)
     with db.connect() as conn:
+        if filled := db.backfill_flow_ids(conn, settings.raw_dir):
+            log(f"用 data/raw 里的原始报表给 {filled} 笔旧的出入金/划转补上了交易 ID")
         for st in statements:
             db.save_statement(conn, st)
         ledger.save(conn, records, source)
