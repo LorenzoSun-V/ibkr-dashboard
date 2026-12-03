@@ -123,7 +123,7 @@ def test_rolling_window_keeps_deposit_on_starting_nav_day(tmp_path, monkeypatch)
 OVERNIGHT_XML = """<FlexQueryResponse><FlexStatements count="1">
 <FlexStatement accountId="U1" fromDate="20261116" toDate="20261117"><Trades>""" + "".join(
     f'<Trade currency="USD" assetCategory="STK" symbol="GOOG" conid="1" tradeDate="20261117" dateTime="{dt}" '
-    f'buySell="BUY" quantity="1" tradePrice="100" ibOrderID="{order}" transactionID="{i}" levelOfDetail="EXECUTION" />'
+    f'buySell="BUY" quantity="1" tradePrice="100" proceeds="-100" fifoPnlRealized="0" ibOrderID="{order}" transactionID="{i}" levelOfDetail="EXECUTION" />'
     for i, (dt, order) in enumerate([
         ("20261117;105549", "day"), ("20261116;221535", "night"),
         ("20261117;000105", "midnight"), ("20261116;235950", "midnight")])
@@ -184,12 +184,12 @@ def _section_stmt(body):
 
 NAV = ('<EquitySummaryInBase><EquitySummaryByReportDateInBase currency="USD" reportDate="20260804" total="1000" />'
        '</EquitySummaryInBase>')
-CASH = ('<CashTransactions><CashTransaction currency="USD" type="Deposits/Withdrawals" amount="500" '
+CASH = ('<CashTransactions><CashTransaction currency="USD" fxRateToBase="1" type="Deposits/Withdrawals" amount="500" '
         'reportDate="20260804" levelOfDetail="DETAIL" /></CashTransactions>')
-TRANSFERS = ('<Transfers><Transfer assetCategory="CASH" currency="USD" type="INTERNAL" direction="IN" '
+TRANSFERS = ('<Transfers><Transfer assetCategory="CASH" currency="USD" fxRateToBase="1" type="INTERNAL" direction="IN" '
              'cashTransfer="200" reportDate="20260804" levelOfDetail="TRANSFER" /></Transfers>')
 TRADES = ('<Trades><Trade symbol="A" conid="1" tradeDate="20260804" dateTime="20260804;100000" quantity="1" '
-          'tradePrice="1" transactionID="1" levelOfDetail="EXECUTION" /></Trades>')
+          'tradePrice="1" proceeds="-1" fifoPnlRealized="0" transactionID="1" levelOfDetail="EXECUTION" /></Trades>')
 
 
 @pytest.mark.parametrize("body, expected", [
@@ -223,3 +223,83 @@ def test_import_only_replaces_sections_it_contains(tmp_path, monkeypatch, body, 
         got = tuple(conn.execute(f"SELECT COUNT(*) FROM {q}").fetchone()[0] for q in (
             "nav", "flows WHERE kind = 'cash'", "flows WHERE kind = 'transfer'", "trades"))
     assert got == expected
+
+
+def _save_both(tmp_path, monkeypatch, first, second):
+    """依次导入两份报表，返回剩下的 (净值, 银行出入金, 划转, 成交)。"""
+    from app import db
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "db_path", tmp_path / "t.db")
+    with db.connect() as conn:
+        db.save_statement(conn, first)
+        db.save_statement(conn, second)
+        return tuple([tuple(r) for r in conn.execute(q)] for q in (
+            "SELECT date, nav FROM nav ORDER BY 1",
+            "SELECT date, amount FROM flows WHERE kind = 'cash' ORDER BY 1, 2",
+            "SELECT date, amount FROM flows WHERE kind = 'transfer' ORDER BY 1, 2",
+            "SELECT trade_date, trade_id FROM trades ORDER BY 1, 2"))
+
+
+def _append(section, row):
+    """在 section 末尾再加一条记录。"""
+    i = section.rindex("</")
+    return section[:i] + row + section[i:]
+
+
+GOOD = {"nav": NAV, "cash": CASH, "transfer": TRANSFERS, "trades": TRADES}
+
+
+@pytest.mark.parametrize("kind, bad_row", [
+    ("nav", '<EquitySummaryByReportDateInBase reportDate="20260805" total="" />'),
+    ("nav", '<EquitySummaryByReportDateInBase total="5" />'),
+    ("cash", '<CashTransaction type="Deposits/Withdrawals" fxRateToBase="1" amount="500" />'),
+    ("cash", '<CashTransaction type="Deposits/Withdrawals" fxRateToBase="1" amount="" reportDate="20260804" />'),
+    ("cash", '<CashTransaction amount="500" fxRateToBase="1" reportDate="20260804" />'),
+    ("cash", '<CashTransaction type="Deposits/Withdrawals" currency="CNH" amount="500" reportDate="20260804" />'),
+    ("transfer", '<Transfer assetCategory="CASH" fxRateToBase="1" direction="IN" reportDate="20260804" />'),
+    ("transfer", '<Transfer assetCategory="CASH" fxRateToBase="1" direction="IN" cashTransfer="200" />'),
+    ("transfer", '<Transfer assetCategory="STK" fxRateToBase="1" direction="IN" reportDate="20260804" />'),
+    ("transfer", '<Transfer assetCategory="STK" currency="HKD" direction="IN" positionAmount="9" reportDate="20260804" />'),
+    ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" levelOfDetail="EXECUTION" />'),
+    ("trades", '<Trade symbol="B" conid="2" quantity="1" tradePrice="1" proceeds="-1" fifoPnlRealized="0" />'),
+    ("trades", '<Trade symbol="B" conid="2" tradeDate="20260804" quantity="1" tradePrice="1" proceeds="-1" />'),
+])
+@pytest.mark.parametrize("with_readable_row", [False, True])
+def test_one_unreadable_row_keeps_existing_data_of_that_kind(tmp_path, monkeypatch, kind, bad_row, with_readable_row):
+    section = GOOD[kind]
+    if with_readable_row:
+        # 报表里另有一条能读出来的记录，内容和已有的不同，也不能拿它覆盖
+        body = _append(section, bad_row).replace('amount="500" reportDate="20260804" levelOfDetail="DETAIL"',
+                                                 'amount="7" reportDate="20260804" levelOfDetail="DETAIL"')
+    else:
+        tag = section[1:section.index(">")]
+        body = f"<{tag}>{bad_row}</{tag}>"
+    second = _section_stmt(body)
+    assert kind not in second.complete
+    assert any("已有数据保持不变" in w for w in second.warnings)
+    assert _save_both(tmp_path, monkeypatch, _section_stmt(NAV + CASH + TRANSFERS + TRADES), second) == (
+        [("2026-08-04", 1000.0)], [("2026-08-04", 500.0)], [("2026-08-04", 200.0)], [("2026-08-04", "1")])
+
+
+@pytest.mark.parametrize("kind", ["nav", "cash", "transfer", "trades"])
+def test_a_row_outside_the_period_does_not_widen_any_deletion(tmp_path, monkeypatch, kind):
+    """报表只覆盖 8/05~8/06，某一类带了一条 8/04 的记录：8/04 的其他旧数据都要留着，重复导入也不会变成两条。"""
+    first = _section_stmt(NAV + _append(CASH, '<CashTransaction type="Deposits/Withdrawals" fxRateToBase="1" '
+                                              'amount="30" reportDate="20260804" />')
+                          + _append(TRANSFERS, '<Transfer assetCategory="CASH" fxRateToBase="1" direction="IN" '
+                                               'cashTransfer="20" reportDate="20260804" />')
+                          + _append(TRADES, TRADES[len("<Trades>"):-len("</Trades>")]
+                                    .replace('transactionID="1"', 'transactionID="2"')))
+    empty = {"nav": "", "cash": "<CashTransactions />", "transfer": "<Transfers />", "trades": "<Trades />"}
+    second = _section_stmt("".join(GOOD[k] if k == kind else empty[k] for k in empty))
+    second.from_date, second.to_date = date(2026, 8, 5), date(2026, 8, 6)
+    assert second.complete >= {kind, "cash", "transfer", "trades"}
+    assert _save_both(tmp_path, monkeypatch, first, second) == (
+        [("2026-08-04", 1000.0)], [("2026-08-04", 30.0), ("2026-08-04", 500.0)],
+        [("2026-08-04", 20.0), ("2026-08-04", 200.0)], [("2026-08-04", "1"), ("2026-08-04", "2")])
+
+
+def test_identical_deposits_on_one_day_are_both_kept(tmp_path, monkeypatch):
+    st = _section_stmt(_append(CASH, CASH[len("<CashTransactions>"):-len("</CashTransactions>")]))
+    assert _save_both(tmp_path, monkeypatch, st, st)[1] == [("2026-08-04", 500.0)] * 2

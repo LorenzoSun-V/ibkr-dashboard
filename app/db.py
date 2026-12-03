@@ -1,6 +1,7 @@
 """SQLite 存储。每次导入按 (账户, 日期区间) 先删后写，IBKR 修正历史数据时会被自动覆盖。
-报表里没有的部分（Flex Query 没勾选，或读不出来）不动已有数据。"""
+每一类（净值、银行出入金、划转、成交）各自覆盖；报表里没有或读不全的那一类，不动已有数据。"""
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime
 
@@ -117,36 +118,33 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         (st.account_id, st.base_currency),
     )
 
-    dates = [d for d in [st.from_date, st.to_date, *st.nav, *(f[0] for f in st.flows)] if d]
-    if not dates:
-        return
-    lo, hi = min(dates).isoformat(), max(dates).isoformat()
-    # NAV 段会多给一行 fromDate 前一天的期初净值，但流水和成交只覆盖 fromDate 起的区间。
-    # 删除流水/成交时不能用 NAV 的最早日期，否则滚动的 365 天窗口每天都会把
-    # 刚滑出窗口那天的入金删掉，入金被算成盈利。
-    period = [d for d in [st.from_date, st.to_date, *(f[0] for f in st.flows)] if d] or dates
-    f_lo, f_hi = min(period).isoformat(), max(period).isoformat()
+    def clear(table: str, column: str, own_dates: list[str], extra: str = "", args: tuple = ()) -> None:
+        """删掉这一类在报表声明的区间（fromDate~toDate）里的旧数据。
 
-    if st.nav:
-        conn.execute("DELETE FROM nav WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, lo, hi))
-    for kind in st.flow_kinds:
-        conn.execute("DELETE FROM flows WHERE account_id = ? AND kind = ? AND date BETWEEN ? AND ?",
-                     (st.account_id, kind, f_lo, f_hi))
-    conn.executemany(
-        "INSERT INTO nav (account_id, date, nav) VALUES (?, ?, ?)",
-        [(st.account_id, d.isoformat(), v) for d, v in st.nav.items()],
-    )
-    conn.executemany(
-        "INSERT INTO flows (account_id, date, amount, kind, description) VALUES (?, ?, ?, ?, ?)",
-        [(st.account_id, d.isoformat(), amt, kind, desc) for d, amt, kind, desc in st.flows
-         if d and kind in st.flow_kinds],
-    )
+        不用任何一行数据的日期去扩大区间：NAV 段会多给一行 fromDate 前一天的期初净值，出入金也可能落在区间外，
+        拿它们来算，会删掉报表并没有重新给出的记录。报表没写区间时，才用这一类自己的日期。"""
+        lo = st.from_date.isoformat() if st.from_date else min(own_dates, default=None)
+        hi = st.to_date.isoformat() if st.to_date else max(own_dates, default=None)
+        if lo is None or hi is None:
+            return
+        conn.execute(f"DELETE FROM {table} WHERE account_id = ? AND {column} BETWEEN ? AND ?{extra}",
+                     (st.account_id, lo, hi, *args))
+
+    # 区间外的行：净值和成交有主键，同一天 / 同一笔直接替换；资金流没有，只补上还没有的
+    if "nav" in st.complete:
+        clear("nav", "date", [d.isoformat() for d in st.nav])
+        conn.executemany("INSERT OR REPLACE INTO nav (account_id, date, nav) VALUES (?, ?, ?)",
+                         [(st.account_id, d.isoformat(), v) for d, v in st.nav.items()])
+    for kind in sorted(st.complete & {"cash", "transfer"}):
+        rows = Counter((st.account_id, d.isoformat(), amt, k, desc) for d, amt, k, desc in st.flows if k == kind)
+        clear("flows", "date", [r[1] for r in rows], " AND kind = ?", (kind,))
+        for row, n in rows.items():
+            have = conn.execute("SELECT COUNT(*) FROM flows WHERE account_id = ? AND date = ? AND amount = ? "
+                                "AND kind = ? AND description = ?", row).fetchone()[0]
+            conn.executemany("INSERT INTO flows (account_id, date, amount, kind, description) VALUES (?, ?, ?, ?, ?)",
+                             [row] * (n - have))
     if st.trades is not None:
-        t_dates = [t["trade_date"] for t in st.trades]
-        t_lo = min([f_lo, *t_dates])
-        t_hi = max([f_hi, *t_dates])
-        conn.execute("DELETE FROM trades WHERE account_id = ? AND trade_date BETWEEN ? AND ?",
-                     (st.account_id, t_lo, t_hi))
+        clear("trades", "trade_date", [t["trade_date"] for t in st.trades])
         cols = TRADE_COLUMNS
         conn.executemany(
             f"INSERT OR REPLACE INTO trades (account_id, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})",
