@@ -237,3 +237,45 @@ def test_revised_starting_nav_is_marked_because_its_flows_are_not_in_the_stateme
     save(OK, stmt("0805", "0806", [("0804", 1500), ("0805", 1500), ("0806", 1500)]))
     assert [x[1:] for x in shown()] == [(k, "gap", [["2026-08-04", "2026-08-04"]]) for k in ("cash", "transfer")]
     assert pending() == ["2026-08-04"]
+
+
+WEEKEND = stmt("0807", "0810", [("0807", 1000), ("0810", 1000)])
+
+
+def test_revised_monday_is_marked_when_the_weekend_flows_are_not_in_the_statement():
+    """周一的盈亏包含周末的流水。报表只给了周一，周六那笔入金就会被算成盈利。"""
+    save(WEEKEND, stmt("0810", "0810", [("0807", 1000), ("0810", 1500)]))
+    gap = [["2026-08-08", "2026-08-09"]]
+    assert shown() == [("U1", "cash", "gap", gap), ("U1", "transfer", "gap", gap)]
+    assert pending() == ["2026-08-10"]
+    # 只补周六，周日还不知道
+    save(stmt("0808", "0808", None, cash=[("0808", 500, "a")]))
+    assert pending() == ["2026-08-10"] and shown()[0] == ("U1", "cash", "gap", [["2026-08-09", "2026-08-09"]])
+    # 补齐后清掉，也不会反过来说净值没更新
+    save(stmt("0808", "0809", None, cash=[("0808", 500, "a")]))
+    assert shown() == [] and pending() == []
+    assert web.get("/api/summary").json()["pnl"] == 0.0
+
+
+def test_revised_monday_with_the_whole_window_is_not_marked():
+    save(WEEKEND, stmt("0808", "0810", [("0807", 1000), ("0810", 1500)], cash=[("0808", 500, "a")]))
+    assert shown() == [] and pending() == []
+
+
+def test_revised_monday_with_missing_flows_marks_the_whole_window():
+    save(WEEKEND, stmt("0808", "0810", [("0807", 1000), ("0810", 1500)], cash=None))
+    assert shown() == [("U1", "cash", "missing", [["2026-08-08", "2026-08-10"]])]
+    assert pending() == ["2026-08-10"]
+
+
+def test_new_day_after_a_hole_between_statements_is_marked():
+    """隔了几天才拉取、报表又没覆盖中间那几天：中间的入金会算进下一个净值日。"""
+    save(OK, stmt("0810", "0810", [("0810", 1500)]))
+    assert shown()[0] == ("U1", "cash", "gap", [["2026-08-06", "2026-08-09"]])
+    assert pending() == ["2026-08-10"]
+
+
+def test_new_nav_uses_flows_that_were_already_imported():
+    save(OK, stmt("0806", "0809", None, cash=[("0808", 500, "a")]), stmt("0810", "0810", [("0810", 1500)]))
+    assert not [x for x in shown() if x[1] != "nav"] and pending() == []
+    assert web.get("/api/summary").json()["pnl"] == 0.0

@@ -103,14 +103,21 @@ def _days(conn, account_id: str) -> dict[date, tuple[date, float, float]]:
     return {r["date"]: (r["prev"], r["nav"] - nav[r["prev"]], r["flow"]) for r in account_daily(nav, flows)}
 
 
+def _covered(conn, account_id: str, kind: str) -> list[Range]:
+    return [(date.fromisoformat(r["start"]), date.fromisoformat(r["end"])) for r in conn.execute(
+        "SELECT start, end FROM coverage WHERE account_id = ? AND kind = ?", (account_id, kind))]
+
+
 def _mismatched(conn, st, before: Before, period: Range) -> dict[str, list[Range]]:
     """盈亏变了、但净值和出入金只有一边是这份报表给的日子，按没更新的那一类归类。
 
-    只看盈亏真的变了的日子：一笔入金会让之后每天的净值都变，但只有入账那天的盈亏会错。"""
+    只看盈亏真的变了的日子：一笔入金会让之后每天的净值都变，但只有入账那天的盈亏会错。
+    一天的盈亏要减掉上一个 NAV 日之后到当天的全部流水，所以周一要连周末一起检查，缺口记在没拿到流水的那几天。"""
     out: dict[str, list[Range]] = {k: [] for k in KINDS}
-
-    def given(kind: str, d: date) -> bool:
-        return kind in st.complete and (period[0] <= d <= period[1] or (kind == "nav" and d in st.nav))
+    # 这份报表完整给出的流水区间；第一次出现的净值，以前导入过的流水也算数，被修订的净值则不算
+    given = {k: [period] if k in st.complete else [] for k in FLOW_KINDS}
+    covered = {k: _covered(conn, st.account_id, k) for k in FLOW_KINDS}
+    nav_given = "nav" in st.complete
 
     for d, (prev, change, flow) in _days(conn, st.account_id).items():
         _, old_change, old_flow = before.days.get(d, (None, 0.0, 0.0))
@@ -118,10 +125,11 @@ def _mismatched(conn, st, before: Before, period: Range) -> dict[str, list[Range
             continue
         if abs(change - old_change) >= 0.005:
             for kind in FLOW_KINDS:
-                if not given(kind, d):
-                    out[kind].append((d, d))
+                known = given[kind] if d in before.days else given[kind] + covered[kind]
+                out[kind] += subtract([(prev + DAY, d)], known)
         # 本来就待核对的日子补上了出入金，是在修正，不算净值没更新
-        if abs(flow - old_flow) >= 0.005 and not given("nav", d) and not any(
+        if abs(flow - old_flow) >= 0.005 and not (
+                nav_given and (period[0] <= d <= period[1] or d in st.nav)) and not any(
                 s <= d and e > prev for s, e in before.pending):
             out["nav"].append((d, d))
     return out
@@ -136,8 +144,7 @@ def update_stale(conn, st, before: Before) -> None:
     period = [(start, end)]
     mismatched = _mismatched(conn, st, before, (start, end))
     for kind in KINDS:
-        covered = [(date.fromisoformat(r["start"]), date.fromisoformat(r["end"])) for r in conn.execute(
-            "SELECT start, end FROM coverage WHERE account_id = ? AND kind = ?", (st.account_id, kind))]
+        covered = _covered(conn, st.account_id, kind)
         row = conn.execute("SELECT * FROM issues WHERE account_id = ? AND kind = ? AND key = 'stale'",
                            (st.account_id, kind)).fetchone()
         open_ranges = _load(row["ranges"]) if row else []
