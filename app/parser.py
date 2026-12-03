@@ -118,7 +118,10 @@ class AccountStatement:
     # IBKR Change in NAV 汇总里的外部资金流（入金+内部划转+转仓），用于对账；未勾选该 section 时为 None
     expected_flow: float | None = None
     warnings: list[str] = field(default_factory=list)
-    # 逐笔成交；None 表示该 Query 没有勾选 Trades section（此时不应覆盖已有成交数据）
+    # 这份报表能完整给出哪几类资金流（"cash" / "transfer"），只有这几类会覆盖已有数据。
+    # 勾选了 section 但期间内没有记录（空标签）也算；没勾选，或有记录但缺字段读不出来的不算
+    flow_kinds: set[str] = field(default_factory=set)
+    # 逐笔成交；None 表示没有勾选 Trades section，或有记录但读不出逐笔成交（此时不应覆盖已有成交数据）
     trades: list[dict] | None = None
 
 
@@ -145,22 +148,33 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             acct.nav[d] = _num(row.get("total"))
             acct.base_currency = acct.base_currency or row.get("currency")
 
+        cash_usable = False
         for row in st.iter("CashTransaction"):
-            if not _is_detail(row):
+            if not _is_detail(row) or row.get("type") is None or row.get("amount") is None:
                 continue
+            cash_usable = True
             if "deposit" not in (row.get("type") or "").lower():
                 continue
             d = parse_date(row.get("reportDate") or row.get("settleDate") or row.get("dateTime"))
             fx = _num(row.get("fxRateToBase")) or 1.0
             acct.flows.append((d, _num(row.get("amount")) * fx, "cash", row.get("description") or ""))
 
+        if "CashTransactions" in acct.sections:
+            if cash_usable or st.find("CashTransactions/CashTransaction") is None:
+                acct.flow_kinds.add("cash")
+            else:
+                acct.warnings.append("Cash Transactions 有记录但读不出明细，已有的银行出入金保持不变。"
+                                     "请在该 section 中勾选 Detail 并 Select All 字段")
+
         blank_transfers = 0
+        transfers_usable = False
         for row in st.iter("Transfer"):
             if not _is_detail(row):
                 continue
             if row.get("direction") is None and row.get("positionAmount") is None and row.get("cashTransfer") is None:
                 blank_transfers += 1
                 continue
+            transfers_usable = True
             fx = _num(row.get("fxRateToBase")) or 1.0
             if (row.get("assetCategory") or "").upper() == "CASH":
                 # 账户间现金划转：不在 CashTransactions 的 Deposits/Withdrawals 里，需要单独计入
@@ -175,6 +189,8 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
             d = parse_date(row.get("reportDate") or row.get("date") or row.get("dateTime"))
             desc = f"{row.get('type', '')} {row.get('symbol', '')} {direction}".strip()
             acct.flows.append((d, value, "transfer", desc))
+        if "Transfers" in acct.sections and (transfers_usable or st.find("Transfers/Transfer") is None):
+            acct.flow_kinds.add("transfer")
         if blank_transfers:
             acct.warnings.append(f"Transfers 有 {blank_transfers} 条记录但没有字段，请在该 section 中 Select All 字段")
         if "CashTransactions" not in acct.sections:
@@ -189,7 +205,8 @@ def parse_flex_xml(text: str) -> list[AccountStatement]:
                 t = _parse_trade(row)
                 if t:
                     acct.trades.append(t)
-            if acct.trades is not None and st.find("Trades/Trade") is not None and not acct.trades:
+            if st.find("Trades/Trade") is not None and not acct.trades:
+                acct.trades = None
                 acct.warnings.append("Trades 中没有逐笔成交（Execution），请在 Trades 选项中勾选 Execution 并 Select All 字段")
 
         for row in st.iter("ChangeInNAV"):

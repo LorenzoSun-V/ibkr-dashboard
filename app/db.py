@@ -1,4 +1,5 @@
-"""SQLite 存储。每次导入按 (账户, 日期区间) 先删后写，IBKR 修正历史数据时会被自动覆盖。"""
+"""SQLite 存储。每次导入按 (账户, 日期区间) 先删后写，IBKR 修正历史数据时会被自动覆盖。
+报表里没有的部分（Flex Query 没勾选，或读不出来）不动已有数据。"""
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -126,15 +127,19 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
     period = [d for d in [st.from_date, st.to_date, *(f[0] for f in st.flows)] if d] or dates
     f_lo, f_hi = min(period).isoformat(), max(period).isoformat()
 
-    conn.execute("DELETE FROM nav WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, lo, hi))
-    conn.execute("DELETE FROM flows WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, f_lo, f_hi))
+    if st.nav:
+        conn.execute("DELETE FROM nav WHERE account_id = ? AND date BETWEEN ? AND ?", (st.account_id, lo, hi))
+    for kind in st.flow_kinds:
+        conn.execute("DELETE FROM flows WHERE account_id = ? AND kind = ? AND date BETWEEN ? AND ?",
+                     (st.account_id, kind, f_lo, f_hi))
     conn.executemany(
         "INSERT INTO nav (account_id, date, nav) VALUES (?, ?, ?)",
         [(st.account_id, d.isoformat(), v) for d, v in st.nav.items()],
     )
     conn.executemany(
         "INSERT INTO flows (account_id, date, amount, kind, description) VALUES (?, ?, ?, ?, ?)",
-        [(st.account_id, d.isoformat(), amt, kind, desc) for d, amt, kind, desc in st.flows if d],
+        [(st.account_id, d.isoformat(), amt, kind, desc) for d, amt, kind, desc in st.flows
+         if d and kind in st.flow_kinds],
     )
     if st.trades is not None:
         t_dates = [t["trade_date"] for t in st.trades]

@@ -1,5 +1,7 @@
 from datetime import date
 
+import pytest
+
 from app import calc
 from app.parser import parse_flex_xml
 
@@ -172,3 +174,52 @@ def test_old_database_gets_exec_date_column(tmp_path, monkeypatch):
         db.save_statement(conn, st)  # 重新导入后补上
         rows = db.load_trades(conn, None, None, None)
         assert trades.build_orders(rows, fx, {})[-1]["date"] == "2026-11-16"
+
+
+def _section_stmt(body):
+    return parse_flex_xml('<FlexQueryResponse><FlexStatements count="1"><FlexStatement accountId="U1" '
+                          f'fromDate="20260803" toDate="20260805">{body}</FlexStatement></FlexStatements>'
+                          '</FlexQueryResponse>')[0]
+
+
+NAV = ('<EquitySummaryInBase><EquitySummaryByReportDateInBase currency="USD" reportDate="20260804" total="1000" />'
+       '</EquitySummaryInBase>')
+CASH = ('<CashTransactions><CashTransaction currency="USD" type="Deposits/Withdrawals" amount="500" '
+        'reportDate="20260804" levelOfDetail="DETAIL" /></CashTransactions>')
+TRANSFERS = ('<Transfers><Transfer assetCategory="CASH" currency="USD" type="INTERNAL" direction="IN" '
+             'cashTransfer="200" reportDate="20260804" levelOfDetail="TRANSFER" /></Transfers>')
+TRADES = ('<Trades><Trade symbol="A" conid="1" tradeDate="20260804" dateTime="20260804;100000" quantity="1" '
+          'tradePrice="1" transactionID="1" levelOfDetail="EXECUTION" /></Trades>')
+
+
+@pytest.mark.parametrize("body, expected", [
+    # (净值, 银行出入金, 划转, 成交) 的剩余条数
+    ("", (1, 1, 1, 1)),
+    (NAV, (1, 1, 1, 1)),
+    (CASH, (1, 1, 1, 1)),
+    (TRANSFERS, (1, 1, 1, 1)),
+    (TRADES, (1, 1, 1, 1)),
+    # 勾选了但期间内没有记录：IBKR 撤销了那笔，应该删掉
+    ("<CashTransactions />", (1, 0, 1, 1)),
+    ("<Transfers />", (1, 1, 0, 1)),
+    ("<Trades />", (1, 1, 1, 0)),
+    # 有记录但没勾字段或只勾了汇总，读不出来：保留已有的
+    ('<CashTransactions><CashTransaction levelOfDetail="DETAIL" /></CashTransactions>', (1, 1, 1, 1)),
+    ('<CashTransactions><CashTransaction type="Deposits/Withdrawals" amount="500" levelOfDetail="SUMMARY" />'
+     '</CashTransactions>', (1, 1, 1, 1)),
+    ('<Transfers><Transfer levelOfDetail="TRANSFER" /></Transfers>', (1, 1, 1, 1)),
+    ('<Trades><Trade levelOfDetail="ORDER" quantity="1" tradeDate="20260804" /></Trades>', (1, 1, 1, 1)),
+    ('<EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="20260804" /></EquitySummaryInBase>',
+     (1, 1, 1, 1)),
+])
+def test_import_only_replaces_sections_it_contains(tmp_path, monkeypatch, body, expected):
+    from app import db
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "db_path", tmp_path / "t.db")
+    with db.connect() as conn:
+        db.save_statement(conn, _section_stmt(NAV + CASH + TRANSFERS + TRADES))
+        db.save_statement(conn, _section_stmt(body))
+        got = tuple(conn.execute(f"SELECT COUNT(*) FROM {q}").fetchone()[0] for q in (
+            "nav", "flows WHERE kind = 'cash'", "flows WHERE kind = 'transfer'", "trades"))
+    assert got == expected
