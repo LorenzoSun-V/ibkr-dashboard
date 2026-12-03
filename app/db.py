@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS trades (
     open_close  TEXT,
     order_type  TEXT,
     exchange    TEXT,
+    exec_date   TEXT,  -- 实际成交日期，和 time 配对；trade_date 是 IBKR 记入的交易日，夜盘成交两者不同
     PRIMARY KEY (account_id, trade_id)
 );
 CREATE INDEX IF NOT EXISTS idx_trades_date ON trades (trade_date);
@@ -76,7 +77,19 @@ TRADE_COLUMNS = (
     "trade_id", "order_id", "trade_date", "time", "asset", "conid", "symbol", "underlying", "description",
     "put_call", "strike", "expiry", "multiplier", "currency", "fx", "side", "cancelled", "quantity", "price",
     "proceeds", "commission", "realized", "open_close", "order_type", "exchange",
+    "exec_date",
 )
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """给旧数据库补上后来新增的列。旧记录的 exec_date 为空，重新拉取或导入后填上。"""
+    if any(r["name"] == "exec_date" for r in conn.execute("PRAGMA table_info(trades)")):
+        return
+    try:
+        conn.execute("ALTER TABLE trades ADD COLUMN exec_date TEXT")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e):  # 另一个线程或进程刚好先加上了
+            raise
 
 
 @contextmanager
@@ -87,6 +100,7 @@ def connect():
     conn.executescript(SCHEMA)
     conn.executescript(ledger.SCHEMA)
     try:
+        _migrate(conn)
         yield conn
         conn.commit()
     finally:

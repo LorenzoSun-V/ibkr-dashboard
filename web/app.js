@@ -506,6 +506,7 @@ function renderOrderList() {
         <div><span>佣金</span><span>${fmtFull(x.commission, false)}</span></div>
         <div><span>已实现盈亏</span><span class="${cls(x.realized)}">${x.realized ? fmtFull(x.realized) : "--"}</span></div>
         <div><span>成交笔数</span><span>${x.fills}${x.last_date !== x.date ? `（至 ${x.last_date}）` : ""}</span></div>
+        ${x.trade_date && x.trade_date !== x.date ? `<div><span>计入交易日</span><span>${esc(x.trade_date)}</span></div>` : ""}
         <div><span>订单类型</span><span>${esc(x.order_type || "--")}</span></div>
         <div><span>交易所</span><span>${esc(x.exchange || "--")}</span></div>
       </div>` : "";
