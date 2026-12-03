@@ -100,7 +100,7 @@ const SECTION_HINTS = {
   trades: "Trades（Execution），字段 Select All",
 };
 const KIND_EFFECTS = {
-  nav: "这些日期的收益可能缺失或不是最新。",
+  nav: "这些日期的收益可能缺失或不是最新，和出入金对不上的日子已标为「待核对」。",
   cash: "这段收益可能把入金算成盈利，已标为「待核对」。",
   transfer: "这段收益可能把转入算成盈利，已标为「待核对」。",
   trades: "订单和盈亏排行可能不全，收益日历不受影响。",
@@ -310,7 +310,7 @@ function renderDayDetail() {
   const accts = Object.entries(r.accounts);
   box.innerHTML = `
     <h3>${state.selected}</h3>
-    ${r.pending ? `<div class="tag-pending">待核对：出入金可能不准，盈亏里也许混有入金</div>` : ""}
+    ${r.pending ? `<div class="tag-pending">待核对：净值和出入金可能对不上，盈亏不一定准</div>` : ""}
     <div class="row"><span>当日盈亏</span><b class="${tone(r.pnl, r.pending)}">${fmtFull(r.pnl)}</b></div>
     <div class="row"><span>当日收益率</span><b class="${tone(r.ret, r.pending)}">${fmtPct(r.ret)}</b></div>
     <div class="row"><span>总资产</span><b>${fmtFull(r.nav, false)}</b></div>

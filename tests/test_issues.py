@@ -185,3 +185,55 @@ def test_range_arithmetic():
     assert issues.merge(d((5, 6), (1, 2), (3, 3), (9, 9))) == d((1, 3), (5, 6), (9, 9))
     assert issues.subtract(d((1, 10)), d((3, 4), (10, 12))) == d((1, 2), (5, 9))
     assert issues.subtract(d((1, 2)), d((1, 2))) == []
+
+
+REVISED = [("0803", 1000), ("0804", 1500), ("0805", 1500)]  # 8/04 补记了一笔 500 的入金
+
+
+@pytest.mark.parametrize("kind", ["cash", "transfers"])
+@pytest.mark.parametrize("bad", ["missing", "unreadable"])
+def test_revised_nav_without_its_flows_is_marked(kind, bad):
+    """同一区间的新报表修订了净值，但出入金没跟上：只标盈亏变了的那天。"""
+    name = {"cash": "cash", "transfers": "transfer"}[kind]
+    second = stmt("0803", "0805", REVISED, **{kind: None if bad == "missing" else [("", 500, "a")]}) \
+        if kind == "cash" or bad == "missing" else stmt("0803", "0805", REVISED, transfers=[("0804", "", "a")])
+    save(OK, second)
+    assert shown() == [("U1", name, bad, [["2026-08-04", "2026-08-04"]])]
+    assert pending() == ["2026-08-04"]
+    save(second)  # 同一份再导入一次，净值没再变，提示也不能消失
+    assert pending() == ["2026-08-04"]
+    save(stmt("0803", "0805", REVISED, **{kind: [("0804", 500, "a")]}))
+    assert shown() == [] and pending() == []
+    assert web.get("/api/summary").json()["pnl"] == 0.0
+
+
+def test_unchanged_nav_with_missing_flows_marks_nothing():
+    save(OK, stmt("0803", "0805", [("0803", 1000), ("0804", 1000), ("0805", 1000)], cash=None))
+    assert shown() == [] and pending() == []
+
+
+def test_revision_explained_by_the_flows_that_did_update_is_not_marked():
+    save(OK, stmt("0803", "0805", REVISED, cash=[("0804", 500, "a")], transfers=None))
+    assert shown() == [] and pending() == []
+
+
+@pytest.mark.parametrize("navs, reason", [(None, "missing"), ([("0804", "")], "unreadable")])
+def test_revised_flows_without_their_nav_are_marked(navs, reason):
+    """反过来：出入金更正了，净值没更新，会算出一笔假的亏损。"""
+    save(OK, stmt("0803", "0805", navs, cash=[("0804", 500, "a")]))
+    assert shown() == [("U1", "nav", reason, [["2026-08-04", "2026-08-04"]])]
+    assert pending() == ["2026-08-04"]
+    save(stmt("0803", "0805", REVISED, cash=[("0804", 500, "a")]))
+    assert shown() == [] and pending() == []
+
+
+def test_filling_in_flows_for_pending_days_does_not_blame_nav():
+    save(OK, stmt("0804", "0807", NAV2, cash=None))
+    save(stmt("0806", "0807", None, cash=[("0806", 500, "a")]))
+    assert shown() == [] and pending() == []
+
+
+def test_revised_starting_nav_is_marked_because_its_flows_are_not_in_the_statement():
+    save(OK, stmt("0805", "0806", [("0804", 1500), ("0805", 1500), ("0806", 1500)]))
+    assert [x[1:] for x in shown()] == [(k, "gap", [["2026-08-04", "2026-08-04"]]) for k in ("cash", "transfer")]
+    assert pending() == ["2026-08-04"]

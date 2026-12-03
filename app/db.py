@@ -220,6 +220,7 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
     )
 
     issues.seed_coverage(conn, st.account_id)
+    before = issues.Before(conn, st.account_id)
 
     def clear(table: str, column: str, own_dates: list[str], extra: str = "", args: tuple = ()) -> None:
         """删掉这一类在报表声明的区间（fromDate~toDate）里的旧数据。
@@ -274,7 +275,7 @@ def save_statement(conn: sqlite3.Connection, st: AccountStatement) -> None:
         "INSERT OR REPLACE INTO fx (date, from_ccy, to_ccy, rate) VALUES (?, ?, ?, ?)",
         [(d.isoformat(), f, t, r) for d, f, t, r in st.fx if r],
     )
-    issues.update_stale(conn, st)
+    issues.update_stale(conn, st, before)
 
 
 def log_fetch(conn: sqlite3.Connection, ok: bool, message: str) -> None:

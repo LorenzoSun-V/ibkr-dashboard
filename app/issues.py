@@ -1,11 +1,13 @@
 """数据问题：哪类数据没更新、影响哪些日期，供网页提示并把那段收益标为「待核对」。
 
-- 没更新（stale）：报表里没有这一类，或明细读不全。受影响的日期 = 报表区间里这一类还从来没有完整导入过的部分；
-  之后有完整的报表覆盖到，就自动消掉。
+- 没更新（stale）：报表里没有这一类，或明细读不全。受影响的日期 = 报表区间里这一类还从来没有完整导入过的部分，
+  加上以前导入过、但这次只更新了净值和出入金其中一边、盈亏因此变了的日子。之后有完整的报表覆盖到，就自动消掉。
 - 没导入（skipped）/ 可能重复（doubtful）：某一笔出入金或成交分不清是不是旧记录的更正，要人来核对，核对后在网页上关掉。
 """
 import json
 from datetime import date, datetime, timedelta
+
+from .calc import account_daily
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coverage (  -- 每一类数据完整导入过的日期区间（含两端）
@@ -84,13 +86,55 @@ def seed_coverage(conn, account_id: str) -> None:
     conn.executemany("INSERT INTO coverage VALUES (?, ?, ?, ?)", [(account_id, k, lo, hi) for k in kinds])
 
 
-def update_stale(conn, st) -> None:
-    """按这份报表更新每一类的覆盖区间和「没更新」的问题。"""
+class Before:
+    """写入新数据之前的样子，用来找出盈亏被改动的日子。"""
+
+    def __init__(self, conn, account_id: str):
+        self.days = _days(conn, account_id)
+        self.pending = pending_ranges(conn).get(account_id, [])
+
+
+def _days(conn, account_id: str) -> dict[date, tuple[date, float, float]]:
+    """每个 NAV 日的（上一个 NAV 日，净值变动，净流入）。"""
+    nav = {date.fromisoformat(r["date"]): r["nav"] for r in conn.execute(
+        "SELECT date, nav FROM nav WHERE account_id = ?", (account_id,))}
+    flows = [(date.fromisoformat(r["date"]), r["amount"]) for r in conn.execute(
+        "SELECT date, amount FROM flows WHERE account_id = ? ORDER BY date", (account_id,))]
+    return {r["date"]: (r["prev"], r["nav"] - nav[r["prev"]], r["flow"]) for r in account_daily(nav, flows)}
+
+
+def _mismatched(conn, st, before: Before, period: Range) -> dict[str, list[Range]]:
+    """盈亏变了、但净值和出入金只有一边是这份报表给的日子，按没更新的那一类归类。
+
+    只看盈亏真的变了的日子：一笔入金会让之后每天的净值都变，但只有入账那天的盈亏会错。"""
+    out: dict[str, list[Range]] = {k: [] for k in KINDS}
+
+    def given(kind: str, d: date) -> bool:
+        return kind in st.complete and (period[0] <= d <= period[1] or (kind == "nav" and d in st.nav))
+
+    for d, (prev, change, flow) in _days(conn, st.account_id).items():
+        _, old_change, old_flow = before.days.get(d, (None, 0.0, 0.0))
+        if abs((change - flow) - (old_change - old_flow)) < 0.005:
+            continue
+        if abs(change - old_change) >= 0.005:
+            for kind in FLOW_KINDS:
+                if not given(kind, d):
+                    out[kind].append((d, d))
+        # 本来就待核对的日子补上了出入金，是在修正，不算净值没更新
+        if abs(flow - old_flow) >= 0.005 and not given("nav", d) and not any(
+                s <= d and e > prev for s, e in before.pending):
+            out["nav"].append((d, d))
+    return out
+
+
+def update_stale(conn, st, before: Before) -> None:
+    """按这份报表更新每一类的覆盖区间和「没更新」的问题。在写入新数据之后调用。"""
     start = st.from_date or min(st.nav, default=None)
     end = st.to_date or max(st.nav, default=None)
     if start is None or end is None:
         return
     period = [(start, end)]
+    mismatched = _mismatched(conn, st, before, (start, end))
     for kind in KINDS:
         covered = [(date.fromisoformat(r["start"]), date.fromisoformat(r["end"])) for r in conn.execute(
             "SELECT start, end FROM coverage WHERE account_id = ? AND kind = ?", (st.account_id, kind))]
@@ -104,7 +148,8 @@ def update_stale(conn, st) -> None:
             # 那一笔的日期现在有完整的报表了，以报表为准
             conn.execute("DELETE FROM issues WHERE account_id = ? AND kind = ? AND reason = 'skipped' AND date BETWEEN ? AND ?",
                          (st.account_id, kind, start.isoformat(), end.isoformat()))
-            ranges, reason = subtract(open_ranges, period), "gap"
+            refreshed = period + ([(d, d) for d in st.nav] if kind == "nav" else [])
+            ranges, reason = merge(subtract(open_ranges, refreshed) + mismatched[kind]), "gap"
             if not ranges:
                 conn.execute("DELETE FROM issues WHERE account_id = ? AND kind = ? AND key = 'stale'",
                              (st.account_id, kind))
@@ -121,9 +166,9 @@ def update_stale(conn, st) -> None:
                     new = new if "nav" in st.complete else []
                 else:
                     new = subtract(new, [(date.min, max(e for _, e in covered))]) if covered else []
-                if not new:
+                if not new and not mismatched[kind]:
                     continue
-            ranges = merge(open_ranges + new)
+            ranges = merge(open_ranges + new + mismatched[kind])
         conn.execute("INSERT INTO issues (account_id, kind, reason, key, ranges, created_at) VALUES (?, ?, ?, 'stale', ?, ?) "
                      "ON CONFLICT (account_id, kind, key) DO UPDATE SET reason = excluded.reason, ranges = excluded.ranges",
                      (st.account_id, kind, reason, _dump(ranges), datetime.now().isoformat(timespec="seconds")))
@@ -151,8 +196,14 @@ def dismiss(conn, issue_id: int) -> bool:
 
 
 def pending_ranges(conn) -> dict[str, list[Range]]:
-    """每个账户里盈亏靠不住的日期区间：出入金或划转没更新、没导入或可能重复。"""
+    """每个账户里盈亏靠不住的日期区间：出入金或划转没更新、没导入或可能重复；净值没跟着出入金更新。"""
     out: dict[str, list[Range]] = {}
     for r in conn.execute("SELECT account_id, ranges FROM issues WHERE dismissed = 0 AND kind IN ('cash', 'transfer')"):
         out.setdefault(r["account_id"], []).extend(_load(r["ranges"]))
-    return {a: merge(v) for a, v in out.items()}
+    # 净值只看有 NAV 的那几天：整天缺净值时日历上本来就没有这一天，之后那天的盈亏是跨天合计，不算错
+    for r in conn.execute("SELECT account_id, ranges FROM issues WHERE dismissed = 0 AND kind = 'nav'").fetchall():
+        for s, e in _load(r["ranges"]):
+            days = conn.execute("SELECT date FROM nav WHERE account_id = ? AND date BETWEEN ? AND ?",
+                                (r["account_id"], s.isoformat(), e.isoformat()))
+            out.setdefault(r["account_id"], []).extend((date.fromisoformat(x["date"]),) * 2 for x in days)
+    return {a: merge(v) for a, v in out.items() if v}
