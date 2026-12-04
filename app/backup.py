@@ -62,6 +62,7 @@ class Result:
     copied: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    exported: list[str] = field(default_factory=list)  # 明文 CSV 导出：写好的账户文件夹
 
 
 def _sha256(path: Path) -> str:
@@ -382,15 +383,27 @@ def exclusive(data_dir: Path, timeout: float | None = None):
 
 def run(dests: list[Path], *, keep: int, now: datetime | None = None,
         db_path: Path | None = None, raw_dir: Path | None = None,
-        lock_timeout: float | None = None) -> dict[str, Result]:
+        lock_timeout: float | None = None, export_dirs: list[Path] = (), export_keep: int = 30) -> dict[str, Result]:
     """先在本机临时文件夹做好并检查数据库快照，再分别写到每个目的地。一个目的地出任何错都不影响别的。
-    整个过程拿着数据目录的锁，和别的备份、恢复、raw 清理串行。"""
+    整个过程拿着数据目录的锁，和别的备份、恢复、raw 清理串行。
+
+    给了 export_dirs 时，所有目的地都写完后，再用同一份检查过的副本导出明文 CSV（见 app.export）。
+    导出的结果记在以导出目录为键的 Result 里（exported、errors），出错不影响已经写好的快照。"""
     db_path = db_path or settings.db_path
     with exclusive(db_path.parent, lock_timeout):
-        return _run(dests, keep=keep, now=now or datetime.now(), db_path=db_path, raw_dir=raw_dir or settings.raw_dir)
+        return _run(dests, keep=keep, now=now or datetime.now(), db_path=db_path, raw_dir=raw_dir or settings.raw_dir,
+                    export_dirs=list(export_dirs), export_keep=export_keep)
 
 
-def _run(dests: list[Path], *, keep: int, now: datetime, db_path: Path, raw_dir: Path) -> dict[str, Result]:
+def default_export_dirs(dests: list[Path]) -> list[Path]:
+    """.env 没写 EXPORT_DIRS 时：项目目录以外的每个备份目的地（NAS）下的 export/。本机 backups/ 不导出。"""
+    if settings.export_dirs is not None:
+        return settings.export_dirs
+    return [d / "export" for d in dests if not d.resolve().is_relative_to(ROOT)]
+
+
+def _run(dests: list[Path], *, keep: int, now: datetime, db_path: Path, raw_dir: Path,
+         export_dirs: list[Path] = (), export_keep: int = 30) -> dict[str, Result]:
     stamp = now.strftime("%Y%m%d-%H%M%S")
     results: dict[str, Result] = {}
     with tempfile.TemporaryDirectory(prefix="ibkr-dashboard-backup-") as tmp:
@@ -414,7 +427,27 @@ def _run(dests: list[Path], *, keep: int, now: datetime, db_path: Path, raw_dir:
                 sync_raw(raw_dir, dest / "raw", now, res)
             except Exception as exc:  # noqa: BLE001
                 res.errors.append(f"raw：{type(exc).__name__}: {exc}")
+        if export_dirs:
+            _export(staged, raw_dir, export_dirs, now, export_keep, results)
     return results
+
+
+def _export(staged: Path, raw_dir: Path, export_dirs: list[Path], now: datetime, keep: int,
+            results: dict[str, Result]) -> None:
+    from . import export
+
+    try:
+        out = export.export_all(staged, raw_dir, export_dirs, today=now.date().isoformat(), keep=keep,
+                                aliases=settings.aliases)
+    except Exception as exc:  # noqa: BLE001 - 导出出任何错都不能连累备份
+        out = {str(d): {"*": exc} for d in export_dirs}
+    for dest, accounts in out.items():
+        res = results.setdefault(f"{dest}（CSV 导出）", Result())
+        for acct, r in accounts.items():
+            if isinstance(r, Exception):
+                res.errors.append(f"CSV 导出 {acct}：{type(r).__name__}: {r}")
+            else:
+                res.exported.append(str(r))
 
 
 def _manifest_files(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -639,7 +672,8 @@ def main(argv: list[str] | None = None) -> int:
 
     stamp = datetime.now().isoformat(timespec="seconds")
     try:
-        results = run(args.to or settings.backup_dirs, keep=args.keep)
+        dests = args.to or settings.backup_dirs
+        results = run(dests, keep=args.keep, export_dirs=default_export_dirs(dests), export_keep=settings.export_keep)
     except (BackupError, OSError, sqlite3.Error) as exc:
         print(f"{stamp} error: 做不了数据库快照：{exc}", file=sys.stderr)
         return 1
@@ -649,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{stamp} 快照已写入：{res.snapshot}")
         if res.reached:
             print(f"{stamp} {dest}/raw：新复制 {len(res.copied)} 个，按规则清理 {len(res.removed)} 个")
+        for folder in res.exported:
+            print(f"{stamp} CSV 已导出：{folder}")
         for err in res.errors:
             failed = True
             print(f"{stamp} error: {dest}：{err}", file=sys.stderr)

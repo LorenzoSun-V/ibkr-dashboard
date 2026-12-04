@@ -37,6 +37,12 @@ class Settings:
         ROOT / d.strip() for d in os.getenv("BACKUP_DIRS", "backups").split(",") if d.strip()
     ])
     backup_keep: int = int(os.getenv("BACKUP_KEEP", "60") or "60")
+    # 备份后导出明文 CSV 的目录，逗号分隔。不写时：每个项目目录以外的备份目的地（NAS）下的 export/；
+    # 写成空（EXPORT_DIRS=）就不导出
+    export_dirs: list[Path] | None = field(default_factory=lambda: None if os.getenv("EXPORT_DIRS") is None else [
+        ROOT / d.strip() for d in os.getenv("EXPORT_DIRS", "").split(",") if d.strip()
+    ])
+    export_keep: int = int(os.getenv("EXPORT_KEEP", "30") or "30")  # 按日期/ 里保留几天
     # 1：每次拉取成功后按规则清理 data/raw（最近 30 天全留，更早的每个 Query 每月留最早一份完整的报表）
     raw_prune_after_fetch: bool = os.getenv("RAW_PRUNE_AFTER_FETCH") == "1"
 
